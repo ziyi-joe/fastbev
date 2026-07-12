@@ -3,7 +3,12 @@ import numpy as np
 from mmdet.datasets.builder import PIPELINES
 from mmdet.datasets.pipelines import Compose, RandomFlip, LoadImageFromFile
 import ipdb
+import os
 
+dump_id = os.environ.get("DUMP_ID", None)
+if dump_id is not None:
+    dump_id = int(dump_id)
+dump_dir = os.environ.get("DUMP_DIR", None)
 
 @PIPELINES.register_module()
 class MultiViewPipeline:
@@ -53,6 +58,15 @@ class MultiViewPipeline:
             if key not in ['img', 'img_prefix', 'img_info']:
                 results[key] = _results[key]
         results['img'] = imgs
+        global dump_id
+        if dump_id is not None:
+            dump_path = f"{dump_dir}/{dump_id}"
+            if not os.path.exists(dump_path):
+                os.makedirs(dump_path)
+            np.save(f"{dump_path}/img.npy", imgs[0])
+            dump_id += 1
+            if dump_id > 1000:
+                assert False
         # resort 2d box by random ids
         if 'gt_bboxes' in results.keys():
             gt_bboxes = self.__sort_list(results['gt_bboxes'], ids_list)

@@ -103,12 +103,12 @@ model = dict(
         use_rotate_nms=True,
         nms_thr=0.2,
         # Scale-NMS
-        nms_type_list=[
-            'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'rotate', 'circle'],
-        nms_thr_list=[0.05, 0.1, 0.1, 0.1, 0.1, 0.05, 0.1, 0.1, 0.1, 0.1],
-        nms_radius_thr_list=[4, 12, 10, 10, 12, 0.85, 0.85, 0.175, 0.175, 0.2],
+        # class order: big_car(0), small_car(1), pedestrian(2), general_object(3)
+        nms_type_list=['rotate', 'rotate', 'circle', 'circle'],
+        nms_thr_list=[0.05, 0.1, 0.1, 0.1],
+        nms_radius_thr_list=[4, 12, 1.0, 1.0],
         # 重缩放因子 - 值越大，NMS时框会被放大，抑制效果更强
-        nms_rescale_factor=[1.2, 0.7, 0.55, 0.4, 0.7, 1.2, 1.3, 4.5, 9.0, 1.2],
+        nms_rescale_factor=[1.2, 0.7, 2.5, 2.0],
         test_mode = 'test_pth',
     )
 )
@@ -116,9 +116,12 @@ model = dict(
 # If point cloud range is changed, the models should also change their point cloud range accordingly
 point_cloud_range = [0, -25.6, -5, 100.0, 25.6, 3]
 # For nuScenes we usually do 10-class detection
+# class_names = [
+#     'car', 'truck', 'trailer', 'bus', 'construction_vehicle', 'bicycle',
+#     'motorcycle', 'pedestrian', 'traffic_cone', 'barrier'
+# ]
 class_names = [
-    'car', 'truck', 'trailer', 'bus', 'construction_vehicle', 'bicycle',
-    'motorcycle', 'pedestrian', 'traffic_cone', 'barrier'
+    'big_car', 'small_car', 'pedestrian', 'general_object'
 ]
 dataset_type = 'NuScenesMultiView_Map_Dataset2'
 data_root = './data/nuscenes/' if not local_mode else './data/nuscenes_mini/'
@@ -284,7 +287,7 @@ data = dict(
         test_mode=True,
         with_box2d=False,
         box_type_3d='LiDAR',
-        ann_file='/root/ziyi/fastbev/data/qirui_test.pkl' if not local_mode else '/root/ziyi/fastbev/data/qirui_test.pkl',
+        ann_file='/root/ziyi/dianchuang_data/fastbev_format/dianchuang_infos_mini.pkl',
         load_interval=1,
         sequential=seq,
         n_times=n_time,
@@ -301,7 +304,7 @@ data = dict(
 
 optimizer = dict(
     type='AdamW2',
-    lr=1e-4,
+    lr=5e-4,
     weight_decay=0.01,
     paramwise_cfg=dict(
         custom_keys={'backbone': dict(lr_mult=0.1, decay_mult=1.0)}))
@@ -314,7 +317,7 @@ lr_config = dict(
     warmup_iters=1000,
     warmup_ratio=1e-5,
     power=1.0,
-    min_lr=5e-5,
+    min_lr=3e-5,
     by_epoch=False
 )
 
@@ -323,7 +326,7 @@ lr_config = dict(
 #     by_epoch=False
 # )
 
-total_epochs = 10
+total_epochs = 30
 checkpoint_config = dict(interval=1)
 log_config = dict(
     interval=10,
@@ -336,7 +339,7 @@ dist_params = dict(backend='nccl')
 find_unused_parameters = True  # todo: fix number of FPN outputs
 log_level = 'INFO'
 
-load_from = '/root/ziyi/fastbev/work_dirs/0418/epoch_10.pth'
+load_from = '/root/ziyi/fastbev/work_dirs/0531/epoch_14.pth'
 resume_from = None
 # resume_from = "/workspace/clean_up/fastbev/work_dirs/minjie/change_model_concat_load/epoch_2.pth"
 workflow = [('train', 1)]

@@ -278,6 +278,14 @@ class FastBEV(BaseDetector):
         else:
             raise ValueError(f"Unsupported test mode: {mode}")
         ###################### backbone resnet + fpn ######################
+        global dump_id
+        if dump_id is not None:
+            dump_path = f"{dump_dir}/{dump_id}"
+            if not os.path.exists(dump_path):
+                os.makedirs(dump_path)
+            np.save(f"{dump_path}/img_feat.npy", mlvl_feats[0][:1].detach().cpu().numpy())
+            if dump_id > 1000:
+                assert False
 
         # 2d feat -> bev feat
         mlvl_volumes = []
@@ -339,7 +347,6 @@ class FastBEV(BaseDetector):
     
             mlvl_volumes.append(torch.cat(volume_list, dim=1))  # list([bs, seq, Z*C, vx, vy])
         
-        global dump_id
         if dump_id is not None:
             dump_path = f"{dump_dir}/{dump_id}"
             if not os.path.exists(dump_path):

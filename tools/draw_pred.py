@@ -35,29 +35,37 @@ from onnx_infer import get_ego_transforms
 from collections import deque
 from pyquaternion import Quaternion
 from sklearn.decomposition import PCA
+from scipy.interpolate import splprep, splev
 
-def fit_line_segment_pca(points):
-    # 1. PCA 拟合直线方向
+def fit_line_segment_pca(points, n_points=6):
+    # 1. 用 PCA 主方向对点排序，保证顺序合理
     pca = PCA(n_components=1)
     pca.fit(points)
-    
-    # 2. 得到中心点和方向向量
-    center = pca.mean_
-    direction = pca.components_[0]
-    
-    # 3. 将所有点投影到该方向上
-    # 投影公式：p' = center + ( (p - center) · direction ) * direction
-    projections = []
-    for p in points:
-        dist = np.dot(p - center, direction)
-        projections.append(dist)
-    
-    # 4. 找到投影的最远两端
-    min_dist, max_dist = min(projections), max(projections)
-    endpoint1 = center + min_dist * direction
-    endpoint2 = center + max_dist * direction
-    
-    return np.array([endpoint1, endpoint2])
+    projections = np.dot(points - pca.mean_, pca.components_[0])
+    sorted_points = points[np.argsort(projections)]
+
+    # 2. 去重（相邻点过近会导致样条奇异）
+    dists = np.linalg.norm(np.diff(sorted_points, axis=0), axis=1)
+    keep = np.concatenate([[True], dists > 1e-6])
+    sorted_points = sorted_points[keep]
+
+    if len(sorted_points) < 4:
+        # 点太少，退化为线性等间距采样
+        t = np.linspace(0, 1, n_points)
+        t_src = np.linspace(0, 1, len(sorted_points))
+        return np.stack([
+            np.interp(t, t_src, sorted_points[:, 0]),
+            np.interp(t, t_src, sorted_points[:, 1]),
+        ], axis=1)
+
+    # 3. 样条拟合（k=3 三次，s 控制平滑度）
+    k = min(3, len(sorted_points) - 1)
+    tck, _ = splprep([sorted_points[:, 0], sorted_points[:, 1]], k=k, s=len(sorted_points))
+
+    # 4. 均匀采样 n_points 个点
+    u_new = np.linspace(0, 1, n_points)
+    xs, ys = splev(u_new, tck)
+    return np.stack([xs, ys], axis=1)
 
 def lane_postprocess(bev_map, instance_map, voxel_size=(0.5, 0.4), pc_range=(0, -25.6)):
     """
@@ -111,7 +119,7 @@ def lane_postprocess(bev_map, instance_map, voxel_size=(0.5, 0.4), pc_range=(0, 
 
         # 使用DBSCAN聚类实例
         # 同一instance的像素embedding距离较近
-        clustering = DBSCAN(eps=0.6, min_samples=5, metric='euclidean')
+        clustering = DBSCAN(eps=0.5, min_samples=5, metric='euclidean')
         labels = clustering.fit_predict(embeddings)
 
         # 对每个实例进行处理
@@ -424,7 +432,7 @@ def main():
     if not os.path.exists(save_path):
         os.makedirs(save_path)
     for i, data in tqdm(enumerate(data_loader)):
-        if i > 500:
+        if i > 2000:
             break
         # breakpoint()
         intrinsic0 = data['intrinsic'][0].cpu().numpy()[0].astype(np.float32)
@@ -457,6 +465,7 @@ def main():
         # # 可视化gt
         # gt_len = len(data['gt_bboxes_3d'].data[0][0].tensor)
         # result[0]['boxes_3d'] = data['gt_bboxes_3d'].data[0][0]
+        # result[0]['labels_3d'] = data['gt_labels_3d'].data[0][0]
         # result[0]['scores_3d'] = torch.ones(gt_len)
         # final_output_list = []
         # cam_output = {}
@@ -472,6 +481,8 @@ def main():
         # bev_map = data['bev_map'][0].cpu().numpy()
         
         # 车道线后处理
+        bev_map[0, bev_map[1]>0.45] = 0
+        bev_map[2, bev_map[1]>0.45] = 0
         lane_vectors = lane_postprocess(bev_map, instance_map)
         
         ego2cam = data['ego2cam'][0]
@@ -499,11 +510,14 @@ def main():
             points_img = (points_camera @ intrinsic0.T)[:, :2]
             h, w = front_img.shape[:2]
             if vector['category'] in ['solid_lane', 'dashed_lane']:
-                p0 = points_img[0].astype(np.int64)
-                p1 = points_img[1].astype(np.int64)
-                ret, p0c, p1c = cv2.clipLine((0, 0, w, h), tuple(p0), tuple(p1))
-                if ret:
-                    cv2.line(front_img, p0c, p1c, color=bev_clr[vector['category']], thickness=5)
+                for seg_i in range(len(points_img) - 1):
+                    p0 = points_img[seg_i].astype(np.int64)
+                    p1 = points_img[seg_i + 1].astype(np.int64)
+                    ret, p0c, p1c = cv2.clipLine((0, 0, w, h), tuple(p0), tuple(p1))
+                    if ret:
+                        cv2.line(front_img, p0c, p1c, color=bev_clr[vector['category']], thickness=5)
+                        cv2.circle(front_img, tuple(p0), radius=10, color=bev_clr[vector['category']], thickness=-1)
+                        cv2.circle(front_img, tuple(p1), radius=10, color=bev_clr[vector['category']], thickness=-1)
             else:
                 for point in points_img:
                     pt = point.astype(np.int64)
@@ -514,8 +528,8 @@ def main():
             show_imgs = det_post_process(result[0], front_img, ego2cam, intrinsic0, vis_info, 0.0, cam_output)[0]
         else:
             show_imgs = front_img
-        # cv2.imwrite(f"{save_path}/{i}.jpg", show_imgs)
-        # continue
+        cv2.imwrite(f"{save_path}/{i}.jpg", show_imgs)
+        continue
         
         
         # 可视化bev

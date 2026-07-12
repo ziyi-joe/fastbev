@@ -69,4 +69,4 @@ def images_to_mp4_cv2(image_folder, fps=24, start=None, end=None):
 # 使用示例
 if __name__ == "__main__":
     args = parse_args()
-    images_to_mp4_cv2(args.path, fps=6, start=args.start, end=args.end)
+    images_to_mp4_cv2(args.path, fps=10, start=args.start, end=args.end)
