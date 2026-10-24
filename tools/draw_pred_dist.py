@@ -11,7 +11,10 @@ from mmcv.parallel import MMDataParallel, MMDistributedDataParallel
 from mmcv.runner import (get_dist_info, init_dist, load_checkpoint,
                          wrap_fp16_model)
 from os import path as osp
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 
 mmdet3d_root = os.environ.get('MMDET3D')
 if mmdet3d_root is not None and osp.exists(mmdet3d_root):
@@ -24,7 +27,7 @@ from mmdet3d.models import build_model
 from mmdet.apis import set_random_seed
 from mmdet.datasets import replace_ImageToTensor
 from mmcv.parallel import scatter_kwargs
-from draw_det_utils import det_post_process
+from draw_det_utils import CLASS_NAMES, color_map, det_post_process
 from tqdm import tqdm
 import cv2
 import numpy as np
@@ -173,7 +176,19 @@ def parse_args():
         '--vis',
         action='store_true',
         help='whether vis')
-    parser.add_argument('--debug_num', type=int, default=2000)
+    parser.add_argument(
+        '--start-frame',
+        type=int,
+        default=0,
+        help='first frame index to visualize')
+    parser.add_argument(
+        '--max-frames',
+        type=int,
+        default=None,
+        help='max frames to visualize (-1 = all remaining from --start-frame). '
+             'Default: --debug_num')
+    parser.add_argument('--debug_num', type=int, default=2000,
+                        help='fallback frame cap when --max-frames is omitted')
     parser.add_argument('--extrinsic-noise', '-n', type=float, default=0)
 
     args = parser.parse_args()
@@ -240,21 +255,105 @@ def visualize_single(i, scatter_data, result, bev_map, instance_map, save_path):
                 p1 = points_img[seg_i + 1].astype(np.int64)
                 ret, p0c, p1c = cv2.clipLine((0, 0, w, h), tuple(p0), tuple(p1))
                 if ret:
-                    cv2.line(front_img, p0c, p1c, color=bev_clr[vector['category']], thickness=5)
-                    cv2.circle(front_img, tuple(p0), radius=10, color=bev_clr[vector['category']], thickness=-1)
-                    cv2.circle(front_img, tuple(p1), radius=10, color=bev_clr[vector['category']], thickness=-1)
+                    cv2.line(front_img, p0c, p1c, color=bev_clr[vector['category']], thickness=2)
+                    cv2.circle(front_img, tuple(p0), radius=3, color=bev_clr[vector['category']], thickness=-1)
+                    cv2.circle(front_img, tuple(p1), radius=3, color=bev_clr[vector['category']], thickness=-1)
         else:
             for point in points_img:
                 pt = point.astype(np.int64)
                 if 0 <= pt[0] < w and 0 <= pt[1] < h:
-                    cv2.circle(front_img, tuple(pt), radius=5, color=bev_clr[vector['category']], thickness=-1)
+                    cv2.circle(front_img, tuple(pt), radius=2, color=bev_clr[vector['category']], thickness=-1)
 
     if len(result[0]['boxes_3d'].tensor) > 0:
-        show_imgs = det_post_process(result[0], front_img, ego2cam, intrinsic0, vis_info, 0.0, cam_output)[0]
+        show_imgs = det_post_process(
+            result[0], front_img, ego2cam, intrinsic0, vis_info, 0.0,
+            cam_output, box_thickness=1)[0]
     else:
         show_imgs = front_img
 
-    cv2.imwrite(f"{save_path}/{i}.jpg", show_imgs)
+    x0, y0 = 8, 18
+    for k, name in enumerate(CLASS_NAMES):
+        y = y0 + k * 18
+        cv2.rectangle(show_imgs, (x0, y - 10), (x0 + 14, y + 2), color_map[k], -1)
+        cv2.putText(
+            show_imgs, name, (x0 + 18, y), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+            color_map[k], 1, cv2.LINE_AA)
+
+    _, bev_h, bev_w = bev_map_np.shape
+    fig, ax = plt.subplots(1, 2, figsize=(24, 12))
+    bev_vis = np.zeros((bev_h, bev_w, 3), dtype=np.uint8)
+    lane_clr = [255, 0, 0]
+    road_clr = [0, 255, 0]
+    crossing_clr = [0, 255, 255]
+    bev_vis[bev_map_np[2] > 0.4] = tuple([int(0.6 * x) for x in lane_clr])
+    bev_vis[bev_map_np[0] > 0.45] = tuple([int(0.6 * x) for x in road_clr])
+    bev_vis[bev_map_np[1] > 0.5] = tuple([int(0.6 * x) for x in crossing_clr])
+    bev_vis = np.flip(bev_vis, 0)
+    bev_vis = np.flip(bev_vis, 1)
+    ax[0].set_facecolor('black')
+    ax[0].imshow(bev_vis, extent=[-bev_w / 2.0, bev_w / 2.0, 0, bev_h])
+    ax[1].imshow(cv2.cvtColor(show_imgs, cv2.COLOR_BGR2RGB))
+
+    mot_length = 3
+    mot_width = 2
+    ego_polygon = np.array(
+        [[mot_length / 2, -mot_length / 2, -mot_length / 2, mot_length / 2,
+          mot_length / 2],
+         [mot_width / 2, mot_width / 2, -mot_width / 2, -mot_width / 2,
+          mot_width / 2]]).T
+    ego_polygon_vis = np.flip(ego_polygon, axis=1)
+    ego_polygon_vis[..., 0] *= -1
+    ax[0].plot(
+        ego_polygon_vis[:, 0] / 0.5, ego_polygon_vis[:, 1] / 0.4, color='red')
+
+    boxes_3d = result[0]['boxes_3d']
+    labels_3d = result[0]['labels_3d']
+    if len(boxes_3d.tensor) > 0:
+        for mot_id in range(len(boxes_3d)):
+            mot_polygon = boxes_3d.corners[mot_id, :, :2][::2].cpu().numpy()
+            mot_polygon = np.array([
+                mot_polygon[0], mot_polygon[1], mot_polygon[3],
+                mot_polygon[2], mot_polygon[0]
+            ])
+            mot_polygon[..., 0] /= 0.5
+            mot_polygon[..., 1] /= 0.4
+            mot_polygon_vis = np.flip(mot_polygon, axis=1)
+            mot_polygon_vis[..., 0] *= -1
+            label_id = int(labels_3d[mot_id].item())
+            bgr = color_map.get(label_id, (0, 0, 255))
+            rgb = (bgr[2] / 255.0, bgr[1] / 255.0, bgr[0] / 255.0)
+            ax[0].plot(
+                mot_polygon_vis[:, 0],
+                mot_polygon_vis[:, 1],
+                color=rgb,
+                linestyle='-')
+
+    ax[0].legend(
+        handles=[
+            Patch(color=(color_map[k][2] / 255.0, color_map[k][1] / 255.0,
+                         color_map[k][0] / 255.0),
+                  label=name)
+            for k, name in enumerate(CLASS_NAMES)
+        ],
+        loc='upper right',
+        fontsize=10,
+        facecolor='black',
+        edgecolor='white',
+        labelcolor='white')
+
+    ax[0].grid(True, color='0.35', alpha=0.5)
+    ax[0].set_xlim(-bev_w / 2.0, bev_w / 2.0)
+    ax[0].set_ylim(-10, bev_h)
+    ax[0].axis('equal')
+    ax[0].tick_params(colors='white')
+    for spine in ax[0].spines.values():
+        spine.set_color('white')
+    ax[0].set_title('BEV', color='white')
+    ax[1].grid(False)
+    ax[1].set_title('Front')
+    fig.tight_layout()
+    fig.savefig(f"{save_path}/{i}.jpg")
+    plt.close(fig)
 
 
 def main():
@@ -303,6 +402,22 @@ def main():
 
     # Build dataset and dataloader
     dataset = build_dataset(cfg.data.test)
+    n_total = len(dataset)
+    start_frame = max(0, min(args.start_frame, n_total))
+    if args.max_frames is None:
+        n_draw = args.debug_num
+    elif args.max_frames < 0:
+        n_draw = n_total - start_frame
+    else:
+        n_draw = args.max_frames
+    end_frame = min(n_total, start_frame + max(0, n_draw))
+    if start_frame != 0 or end_frame != n_total:
+        from torch.utils.data import Subset
+        dataset = Subset(dataset, list(range(start_frame, end_frame)))
+    if rank == 0:
+        print(f'Visualizing frames {start_frame} to {end_frame - 1} '
+              f'({end_frame - start_frame} frames, dataset={n_total})')
+
     data_loader = build_dataloader(
         dataset,
         samples_per_gpu=samples_per_gpu,
@@ -351,12 +466,14 @@ def main():
     # Each rank processes its own shard from the distributed sampler
     # The dataloader with dist=True uses DistributedSampler, so each rank
     # sees a disjoint subset. We track the global index via rank/world_size.
-    show_iter = tqdm(enumerate(data_loader), disable=(rank != 0))
+    n_vis = end_frame - start_frame
+    show_iter = tqdm(enumerate(data_loader), disable=(rank != 0), total=len(data_loader))
     for local_i, data in show_iter:
         # global sample index: the distributed sampler interleaves by rank
-        global_i = local_i * world_size + rank
-        if global_i > args.debug_num:
+        subset_i = local_i * world_size + rank
+        if subset_i >= n_vis:
             break
+        global_i = start_frame + subset_i
 
         with torch.no_grad():
             # Manually scatter DataContainers to GPU, bypassing DDP's forward

@@ -1,8 +1,11 @@
 *.pyc
 *.so
+*.npy
+*.onnx
+*.pth
 output/
 data/
-work_dirs/
+work_dirs/**
 compiler/*
 build/
 bst_deploy/

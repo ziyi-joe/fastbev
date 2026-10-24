@@ -279,12 +279,16 @@ class FastBEV(BaseDetector):
             raise ValueError(f"Unsupported test mode: {mode}")
         ###################### backbone resnet + fpn ######################
         global dump_id
+        sample_dump_id = None
         if dump_id is not None:
-            dump_path = f"{dump_dir}/{dump_id}"
-            if not os.path.exists(dump_path):
-                os.makedirs(dump_path)
+            if img_metas and isinstance(img_metas[0], dict) and 'dump_id' in img_metas[0]:
+                sample_dump_id = int(img_metas[0]['dump_id'])
+            else:
+                sample_dump_id = dump_id
+            dump_path = f"{dump_dir}/{sample_dump_id}"
+            os.makedirs(dump_path, exist_ok=True)
             np.save(f"{dump_path}/img_feat.npy", mlvl_feats[0][:1].detach().cpu().numpy())
-            if dump_id > 1000:
+            if sample_dump_id == dump_id and dump_id > 1000:
                 assert False
 
         # 2d feat -> bev feat
@@ -348,16 +352,18 @@ class FastBEV(BaseDetector):
             mlvl_volumes.append(torch.cat(volume_list, dim=1))  # list([bs, seq, Z*C, vx, vy])
         
         if dump_id is not None:
-            dump_path = f"{dump_dir}/{dump_id}"
-            if not os.path.exists(dump_path):
-                os.makedirs(dump_path)
+            dump_path = f"{dump_dir}/{sample_dump_id}"
+            os.makedirs(dump_path, exist_ok=True)
             np.save(f"{dump_path}/bev_feat0.npy", mlvl_volumes[0][:,0].detach().cpu().numpy())
             np.save(f"{dump_path}/bev_feat1.npy", mlvl_volumes[0][:,1].detach().cpu().numpy())
             np.save(f"{dump_path}/bev_feat2.npy", mlvl_volumes[0][:,2].detach().cpu().numpy())
             np.save(f"{dump_path}/bev_feat3.npy", mlvl_volumes[0][:,3].detach().cpu().numpy())
-            dump_id += 1
-            if dump_id > 1000:
-                assert False
+            if img_metas and isinstance(img_metas[0], dict) and 'dump_id' in img_metas[0]:
+                pass
+            else:
+                dump_id += 1
+                if dump_id > 1000:
+                    assert False
             
         if self.style in ['v1', 'v2']:
             mlvl_volumes = torch.cat(mlvl_volumes, dim=1)  # [bs, lvl*seq*c, vx, vy, vz]
@@ -455,8 +461,16 @@ class FastBEV(BaseDetector):
             x = self.bbox_head(feature_bev)
             loss_det = self.bbox_head.loss(*x, gt_bboxes_3d, gt_labels_3d, img_metas)
             losses.update(loss_det)
-            # 计算lane loss
-            bev_map_loss_mask = (version ==2) | (version ==3)
+            # Lane loss on samples whose raster map is nonempty (qirui/waymo
+            # GT, or autolabeled beijing/nv). Empty maps stay det-only.
+            bev_gt = kwargs.get('bev_map', None)
+            if bev_gt is not None:
+                has_lane = bev_gt.reshape(bev_gt.shape[0], -1).sum(dim=1) > 0
+                if version is not None:
+                    has_lane = has_lane | (version == 2) | (version == 3)
+                bev_map_loss_mask = has_lane
+            else:
+                bev_map_loss_mask = (version == 2) | (version == 3)
             if bev_map_loss_mask.any():
                 lane_seg_loss = 10.0 * self.lane_seg_loss(pred_bev_map[bev_map_loss_mask], kwargs['bev_map'][bev_map_loss_mask])
                 lane_emb_loss = 10.0 * self.lane_emb_loss(pred_embed[bev_map_loss_mask], kwargs['instance_map'][bev_map_loss_mask])

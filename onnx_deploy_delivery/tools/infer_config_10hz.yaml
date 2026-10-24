@@ -1,0 +1,25 @@
+# 10Hz dump（文件名 unix 时间戳间隔约 100ms）。其余阈值与 30fps 配置相同。
+
+global:
+  voxel_size: [0.5, 0.4]
+  pc_range: [0.0, -25.6]
+  DT: 0.1
+
+det_3d:
+  track_len: 15
+  det_thresh: 0.3
+  max_connect_dist: 1.5
+  front_thresh: 3.5
+  ttc_w1: 4.0
+  ttc_w2: 3.0
+  ttc_b1: 2.0
+  ttc_b2: 1.5
+  ttc_b3: 1.0
+  lateral_zone_y: 5.0
+  lateral_vel_thresh: 1.5
+  lateral_threat_level: 1
+
+lane_postprocess:
+  cls_thr: [0.5, 0.45, 0.5]
+  min_pixel: 3
+  DBSCAN_param: [0.45, 5]

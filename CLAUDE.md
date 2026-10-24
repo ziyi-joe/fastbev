@@ -89,6 +89,51 @@ Config naming: `fastbev_m{variant}_r{resnet}_s{H}x{W}_v{BEV}_c{channels}_d{depth
 - M2: ResNet34 backbone
 - M4/M5: ResNet50 with larger BEV grid
 
+## Dianchuang Real-Vehicle Data Pipeline
+
+### Data Format (since 0826, all future dianchuang data)
+
+```
+<DATA_ROOT>/sub_XXXX/{rgb,nv12}/dianchuang_infos.pkl + images/
+```
+
+- Each segment `sub_XXXX` has two sub-datasets: `rgb` (704×256, `N_image0.jpg`/`N_image1.jpg`) and `nv12` (1920×1080, `N_nv12_0.jpg`/`N_nv12_1.jpg`); their timestamps correspond one-to-one.
+- `dianchuang_infos.pkl` is nuScenes-style, `version='beijing'`, `ego_pose_valid=True`, `prev`/`next` dict-neighbours (real ego poses → temporal fusion).
+- Pkls are pickled with numpy>=2 and may store Windows `data_path`s (`H:\...`); `tools/vis_dianchuang.py` auto-handles both (numpy._core compat + path remap + native re-serialize).
+- Cameras: `FRONT` = 2MP image0, `FRONT_30` = 8MP image1. Intrinsics in the pkl are **calib 0823** (see table below).
+
+### Inference + Visualization
+
+```bash
+# Batch: all segments x {rgb, nv12} -> $DATA_ROOT/vis/<segment>_<format>/
+bash vis_dianchuang_batch.sh
+#   tune SEGMENTS / FORMATS / MAX_FRAMES / NMS params at the top of the script
+
+# Single segment, single format
+conda run -n fastbev python tools/vis_dianchuang.py \
+    configs/fastbev/exp/paper/fastbev_m0_dianchuang_infer_v2.py \
+    /root/ziyi/fastbev/work_dirs/0607/epoch_30.pth \
+    --ann-file /data1/xuliu/dianchuang0826/sub_0001/rgb/dianchuang_infos.pkl \
+    --image-root /data1/xuliu/dianchuang0826/sub_0001/rgb/images \
+    --work-dir /tmp/pkl_conv --output-dir ./vis_out \
+    --start-frame 0 --max-frames -1
+```
+
+**Key config**: `configs/fastbev/exp/paper/fastbev_m0_dianchuang_infer_v2.py`  
+**Checkpoint**: `/root/ziyi/fastbev/work_dirs/0607/epoch_30.pth`  
+**Classes**: `['big_car', 'small_car', 'pedestrian', 'general_object']`  
+**Model output**: 3D boxes `(x, y, z, w, l, h, yaw, vx, vy)` in LiDAR/ego frame.
+
+### Camera Calibration (calib 0823)
+
+| Camera | Intrinsics (1920×1088 calibrated) | Intrinsics (nv12 pkl, 1920×1080) | Intrinsics (rgb pkl, 704×256) |
+|--------|-----------------------------------|----------------------------------|-------------------------------|
+| FRONT (2MP) | `fx=1000.783 fy=1008.237 cx=952.437 cy=555.657` | `fx=1000.78 fy=1000.82 cx=952.44 cy=551.57` | `fx=366.95 fy=237.23 cx=349.23 cy=130.74` |
+| FRONT_30 (8MP) | `fx=2923.499 fy=2944.838 cx=967.039 cy=539.244` | `fx=2923.50 fy=2923.18 cx=967.04 cy=535.28` | `fx=1071.95 fy=692.90 cx=354.58 cy=126.88` |
+
+**Extrinsics (sensor2ego)**: translation `[1.893, 0.070, 1.171]` m (forward-facing cameras).  
+**Mounting positions** (from 安装数据.txt): 98cm from right, 155cm from engine hood, 82cm from left, 279cm from rear, 117cm above ground.
+
 ## Code Style
 
 - yapf with PEP8 base style

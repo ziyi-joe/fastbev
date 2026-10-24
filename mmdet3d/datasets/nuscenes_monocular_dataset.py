@@ -289,6 +289,10 @@ def get_colors():
 
 
 def imread(img_path):
+    from mmdet3d.datasets.dianchuang_bin import (
+        is_dianchuang_bin, read_dianchuang_bin_bgr)
+    if is_dianchuang_bin(img_path):
+        return read_dianchuang_bin_bgr(img_path)
     img = mmcv.imread(img_path)
     return img
 

@@ -104,11 +104,13 @@ model = dict(
         nms_thr=0.2,
         # Scale-NMS
         # class order: big_car(0), small_car(1), pedestrian(2), general_object(3)
+        # pedestrian uses circle NMS (center dist^2); 0.36 ≈ 0.6m so nearby
+        # people are kept while same-person duplicates are still suppressed.
         nms_type_list=['rotate', 'rotate', 'circle', 'circle'],
         nms_thr_list=[0.05, 0.1, 0.1, 0.1],
-        nms_radius_thr_list=[4, 12, 1.0, 1.0],
-        # 重缩放因子 - 值越大，NMS时框会被放大，抑制效果更强
-        nms_rescale_factor=[1.2, 0.7, 2.5, 2.0],
+        nms_radius_thr_list=[4, 12, 0.36, 1.0],
+        # 重缩放因子 - 值越大，NMS时框会被放大，抑制效果更强 (circle 时无效)
+        nms_rescale_factor=[1.2, 1.0, 1.0, 2.0],
         test_mode = 'test_pth',
     )
 )
@@ -159,7 +161,7 @@ file_client_args = dict(backend='disk')
 #     backend='petrel',
 #     path_mapping=dict({
 #         data_root: 'public-1424:s3://openmmlab/datasets/detection3d/nuscenes/'}))
-n_time = 4
+n_time = 4  # [current, t-0.1s, t-0.2s, t-0.3s] at 10 Hz; prev sorted nearest-first
 seq=True
 train_pipeline = [
     dict(type='MultiViewPipeline', sequential=seq, n_images=2, n_times=n_time, transforms=[
@@ -245,14 +247,14 @@ data = dict(
         load_interval=1,
         sequential=seq,
         n_times=n_time,
-        train_adj_ids=[3,2,1],
+        train_adj_ids=[0, 1, 2],
         speed_mode='abs_velo',
         max_interval=10,
         min_interval=0,
         fix_direction=True,
         prev_only=True,
         test_adj='prev',
-        test_adj_ids=[1, 3, 5],
+        test_adj_ids=[0, 1, 2],
         test_time_id=None,
         local_mode=local_mode
     ),
@@ -269,13 +271,13 @@ data = dict(
         load_interval=1,
         sequential=seq,
         n_times=n_time,
-        train_adj_ids=[1, 3, 5],
+        train_adj_ids=[0, 1, 2],
         speed_mode='abs_velo',
         max_interval=10,
         min_interval=0,
         fix_direction=True,
         test_adj='prev',
-        test_adj_ids=[1, 3, 5],
+        test_adj_ids=[0, 1, 2],
         test_time_id=None,
     ),
     test=dict(
@@ -287,17 +289,17 @@ data = dict(
         test_mode=True,
         with_box2d=False,
         box_type_3d='LiDAR',
-        ann_file='/root/ziyi/dianchuang_data/fastbev_format/dianchuang_infos_mini.pkl',
+        ann_file='/root/ziyi/dianchuang_data/fastbev_format/dianchuang_infos.pkl',
         load_interval=1,
         sequential=seq,
         n_times=n_time,
-        train_adj_ids=[1, 3, 5],
+        train_adj_ids=[0, 1, 2],
         speed_mode='abs_velo',
         max_interval=10,
         min_interval=0,
         fix_direction=True,
         test_adj='prev',
-        test_adj_ids=[3,2,1],
+        test_adj_ids=[0, 1, 2],
         test_time_id=None,
     )
 )

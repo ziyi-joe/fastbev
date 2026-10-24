@@ -433,7 +433,11 @@ class PointShuffle(object):
 
 @PIPELINES.register_module()
 class ObjectRangeFilter(object):
-    """Filter objects by the range.
+    """Filter objects by BEV range and current-frame camera visibility.
+
+    A box is kept if its center is inside ``point_cloud_range`` and at least
+    one 3D corner projects into a current-frame image (after image aug).
+    Temporal adjacent cameras are ignored.
 
     Args:
         point_cloud_range (list[float]): Point cloud range.
@@ -441,6 +445,58 @@ class ObjectRangeFilter(object):
 
     def __init__(self, point_cloud_range):
         self.pcd_range = np.array(point_cloud_range, dtype=np.float32)
+
+    def _cam_visible_mask(self, gt_bboxes_3d, input_dict):
+        """True where a box has >=1 corner on a current-frame camera."""
+        n = len(gt_bboxes_3d)
+        device = gt_bboxes_3d.tensor.device
+        if n == 0:
+            return torch.ones((0,), dtype=torch.bool, device=device)
+
+        imgs = input_dict.get('img', None)
+        lidar2img = input_dict.get('lidar2img', None)
+        if imgs is None or lidar2img is None:
+            return torch.ones((n,), dtype=torch.bool, device=device)
+        extrinsics = (
+            lidar2img.get('extrinsic', None)
+            if isinstance(lidar2img, dict) else lidar2img)
+        if extrinsics is None:
+            return torch.ones((n,), dtype=torch.bool, device=device)
+        if not isinstance(extrinsics, (list, tuple)):
+            extrinsics = [extrinsics]
+        if not isinstance(imgs, (list, tuple)):
+            imgs = [imgs]
+
+        # After RandomAugImageMultiViewImage, `intrinsic` is current views
+        # only; `img` / extrinsic also contain temporal adjacent frames.
+        intr = input_dict.get('intrinsic', None)
+        n_curr = len(intr) if isinstance(intr, (list, tuple)) else min(
+            2, len(imgs))
+        n_curr = min(n_curr, len(imgs), len(extrinsics))
+        if n_curr <= 0:
+            return torch.ones((n,), dtype=torch.bool, device=device)
+
+        corners = gt_bboxes_3d.corners.detach().cpu().numpy().reshape(-1, 3)
+        pts_h = np.concatenate(
+            [corners, np.ones((corners.shape[0], 1), dtype=np.float64)],
+            axis=1)
+        vis = np.zeros((n,), dtype=bool)
+        for i in range(n_curr):
+            h, w = imgs[i].shape[:2]
+            P = np.asarray(extrinsics[i], dtype=np.float64)
+            if P.shape == (3, 4):
+                uvz = pts_h @ P.T
+            else:
+                uvz = (pts_h @ P.reshape(4, 4).T)[:, :3]
+            z = uvz[:, 2].reshape(n, 8)
+            uv = (uvz[:, :2] / np.clip(uvz[:, 2:3], 1e-5, None)).reshape(
+                n, 8, 2)
+            in_img = (
+                (z > 0.1)
+                & (uv[..., 0] >= 0) & (uv[..., 0] < w)
+                & (uv[..., 1] >= 0) & (uv[..., 1] < h))
+            vis |= in_img.any(axis=1)
+        return torch.from_numpy(vis).to(device)
 
     def __call__(self, input_dict):
         """Call function to filter objects by the range.
@@ -462,15 +518,8 @@ class ObjectRangeFilter(object):
         gt_bboxes_3d = input_dict['gt_bboxes_3d']
         gt_labels_3d = input_dict['gt_labels_3d']
         mask = gt_bboxes_3d.in_range_bev(bev_range)
-        # 只保留前向45度范围内的
-        import torch
-        bbox_angle = torch.atan2(gt_bboxes_3d.center[:, 1], gt_bboxes_3d.center[:, 0])
-        if input_dict['version'] in [3, 4]:
-            fov_mask = abs(bbox_angle) < 99.0
-        else:
-            fov_mask = abs(bbox_angle) < 0.4
-        front_mask = gt_bboxes_3d.center[:, 1] > 2.0
-        mask = mask * fov_mask #* front_mask
+        vis_mask = self._cam_visible_mask(gt_bboxes_3d, input_dict)
+        mask = mask.bool() & vis_mask.to(device=mask.device)
         gt_bboxes_3d = gt_bboxes_3d[mask]
         # mask is a torch tensor but gt_labels_3d is still numpy array
         # using mask to index gt_labels_3d will cause bug when
@@ -1672,26 +1721,24 @@ class InternalRandomFlip3D(RandomFlip3D):
             new_transform = aug_transform @ transform
             cam_info['lidar2cam_rt'] = new_transform
 
-def transform_intrinsics(K, resize, crop):
+def transform_intrinsics(K, post_rot, post_tran):
+    """Apply the image-aug homography to camera intrinsics.
+
+    Same composition as ``rts2proj``: ``K' = post_rot @ K``, then add
+    ``post_tran`` to the third column. ``post_rot`` / ``post_tran`` already
+    include resize, crop, flip, rotate and pad.
     """
-    K: 3x3 ndarray
-    resize_dims: (new_w, new_h)
-    crop: (left, top, right, bottom)
-    orig_dims: (old_w, old_h)
-    """
-    K_new = K.copy()
-    
-    # 应用缩放
-    K_new[0, 0] *= resize  # fx
-    K_new[1, 1] *= resize  # fy
-    K_new[0, 2] *= resize  # cx
-    K_new[1, 2] *= resize  # cy
-    
-    # 应用裁剪偏移
-    K_new[0, 2] -= crop[0] # cx = cx - left
-    K_new[1, 2] -= crop[1] # cy = cy - top
-    
-    return K_new
+    K = np.asarray(K)
+    K3 = np.array(K[:3, :3], dtype=np.float64, copy=True)
+    post_rot = np.asarray(post_rot, dtype=np.float64)
+    post_tran = np.asarray(post_tran, dtype=np.float64).reshape(-1)
+    K_new = post_rot @ K3
+    K_new[:3, 2] += post_tran[:3]
+    if K.shape == (4, 4):
+        full = np.eye(4, dtype=K.dtype)
+        full[:3, :3] = K_new
+        return full
+    return K_new.astype(K.dtype, copy=False)
 
 @PIPELINES.register_module()
 class RandomAugImageMultiViewImage(object):
@@ -1720,6 +1767,9 @@ class RandomAugImageMultiViewImage(object):
         """
         aug_imgs = []
         aug_extrinsics = []
+        # ``results['intrinsic']`` is current-frame cameras only (len=n_images),
+        # while ``img`` also contains temporal adjacent frames.
+        n_intr = len(results.get('intrinsic') or [])
         intr = []
         for cam_id, img in enumerate(results['img']):
             pil_img = Image.fromarray(img, mode='RGB')
@@ -1740,8 +1790,10 @@ class RandomAugImageMultiViewImage(object):
             aug_extrinsics.append(
                 self.rts2proj(results['lidar2img']['lidar2img_aug'][cam_id], post_rot, post_tran)
             )
-        for cam_id in range(2):
-            intr.append(transform_intrinsics(results['intrinsic'][cam_id], resize, crop))
+            if cam_id < n_intr:
+                intr.append(
+                    transform_intrinsics(
+                        results['intrinsic'][cam_id], post_rot, post_tran))
         results['img'] = aug_imgs
         results['lidar2img']['extrinsic'] = aug_extrinsics
         results['img_shape'] = [img.shape for img in results['img']]
@@ -1773,21 +1825,42 @@ class RandomAugImageMultiViewImage(object):
             exit()
         return results
 
+    def _cover_resize_crop(self, H, W, fH, fW, resize, crop_jitter=None):
+        """Resize so the crop window fits inside the image, then crop.
+
+        Prevents PIL from sampling outside the resized canvas (black borders)
+        when source resolution is already close to ``input_size``.
+        """
+        min_resize = max(float(fW) / float(W), float(fH) / float(H))
+        resize = max(float(resize), min_resize)
+        newW = int(np.ceil(W * resize - 1e-6))
+        newH = int(np.ceil(H * resize - 1e-6))
+        # int/ceil can still fall 1px short; bump isotropic scale, not each axis.
+        while newW < fW or newH < fH:
+            resize += 1.0 / max(W, H)
+            newW = int(np.ceil(W * resize - 1e-6))
+            newH = int(np.ceil(H * resize - 1e-6))
+        resize_dims = (newW, newH)
+
+        extra_h = newH - fH
+        extra_w = newW - fW
+        crop_h_start = extra_h // 2
+        crop_w_start = extra_w // 2
+        if crop_jitter is not None:
+            crop_h_start += int(np.random.uniform(*crop_jitter) * fH)
+            crop_w_start += int(np.random.uniform(*crop_jitter) * fW)
+        crop_h_start = int(np.clip(crop_h_start, 0, extra_h))
+        crop_w_start = int(np.clip(crop_w_start, 0, extra_w))
+        crop = (crop_w_start, crop_h_start, crop_w_start + fW, crop_h_start + fH)
+        return resize, resize_dims, crop
+
     def sample_augmentation(self, H, W):
         if self.is_train:
             fH, fW = self.data_config['input_size']  # (640, 1600),
             resize = float(fW)/float(W)  # 1600 / 1600
             resize += np.random.uniform(*self.data_config['resize'])
-            resize_dims = (int(W * resize), int(H * resize))  # 900 1600
-
-            newW, newH = resize_dims  # 1600 900
-            crop_h_start = (newH - fH) // 2  # (900 - 640)  // 2 = 130
-            crop_w_start = (newW - fW) // 2  # 1600 1600
-            crop_h_start += int(np.random.uniform(*self.data_config['crop']) * fH)
-            crop_w_start += int(np.random.uniform(*self.data_config['crop']) * fW)
-
-            # (0, 130, 1600, 130+640)
-            crop = (crop_w_start, crop_h_start, crop_w_start + fW, crop_h_start + fH)
+            resize, resize_dims, crop = self._cover_resize_crop(
+                H, W, fH, fW, resize, crop_jitter=self.data_config['crop'])
 
             flip = self.data_config['flip'] and np.random.choice([0, 1])
             rotate = np.random.uniform(*self.data_config['rot'])
@@ -1795,12 +1868,8 @@ class RandomAugImageMultiViewImage(object):
             fH, fW = self.data_config['test_input_size']
             resize = float(fW)/float(W)
             resize += self.data_config.get('test_resize', 0.0)
-            resize_dims = (int(W * resize), int(H * resize))
-
-            newW, newH = resize_dims
-            crop_h_start = (newH - fH) // 2
-            crop_w_start = (newW - fW) // 2
-            crop = (crop_w_start, crop_h_start, crop_w_start + fW, crop_h_start + fH)
+            resize, resize_dims, crop = self._cover_resize_crop(
+                H, W, fH, fW, resize, crop_jitter=None)
 
             flip = self.data_config['test_flip']
             rotate = self.data_config['test_rotate']

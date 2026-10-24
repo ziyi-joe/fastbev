@@ -2,10 +2,11 @@
 from mmdet.datasets.pipelines import Compose
 from .dbsampler import DataBaseSampler
 from .formating import Collect3D, DefaultFormatBundle, DefaultFormatBundle3D
-from .loading import (LoadAnnotations3D, LoadImageFromFileMono3D,
-                      LoadMultiViewImageFromFiles, LoadPointsFromFile,
-                      LoadPointsFromMultiSweeps, NormalizePointsColor,
-                      PointSegClassMapping, LoadMultiViewImageFromFilesV2)
+from .loading import (LoadAnnotations3D, LoadImageFromFile,
+                      LoadImageFromFileMono3D, LoadMultiViewImageFromFiles,
+                      LoadPointsFromFile, LoadPointsFromMultiSweeps,
+                      NormalizePointsColor, PointSegClassMapping,
+                      LoadMultiViewImageFromFilesV2)
 from .test_time_aug import MultiScaleFlipAug3D
 from .transforms_3d import (BackgroundPointsFilter, GlobalAlignment,
                             GlobalRotScaleTrans, IndoorPatchPointSample,
@@ -28,6 +29,7 @@ __all__ = [
     'PointSample', 'PointSegClassMapping', 'MultiScaleFlipAug3D',
     'LoadPointsFromMultiSweeps', 'BackgroundPointsFilter',
     'VoxelBasedPointSampler', 'GlobalAlignment', 'IndoorPatchPointSample',
-    'LoadImageFromFileMono3D', 'ObjectNameFilter', 'RandomDropPointsColor',
+    'LoadImageFromFile', 'LoadImageFromFileMono3D', 'ObjectNameFilter',
+    'RandomDropPointsColor',
     'RandomJitterPoints', 'LoadMultiViewImageFromFilesV2'
 ]

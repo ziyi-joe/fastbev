@@ -1,4 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import os.path as osp
+
 import torch
 import torchvision
 import mmcv
@@ -7,11 +9,47 @@ from PIL import Image
 from pyquaternion import Quaternion
 
 from mmdet3d.core.points import BasePoints, get_points_type
+from mmdet3d.datasets.dianchuang_bin import (
+    is_dianchuang_bin, read_dianchuang_bin_bgr)
 from mmdet.datasets.builder import PIPELINES
-from mmdet.datasets.pipelines import LoadAnnotations, LoadImageFromFile
+from mmdet.datasets.pipelines import LoadAnnotations
+from mmdet.datasets.pipelines import LoadImageFromFile as _MmdetLoadImageFromFile
 from IPython import embed
 import ipdb
 from ...core.bbox import VectorizedLocalMap
+
+
+@PIPELINES.register_module(force=True)
+class LoadImageFromFile(_MmdetLoadImageFromFile):
+    """mmdet loader plus Dianchuang 704x256 RGB ``.bin``.
+
+    ``.jpg`` / ``.png`` still go through mmcv. Bins keep the original dump
+    layout (HWC before 0907, CHW planar from 0907 on), decoded from the
+    date in the path — bins are not rewritten.
+    """
+
+    def __call__(self, results):
+        if results['img_prefix'] is not None:
+            filename = osp.join(results['img_prefix'],
+                                results['img_info']['filename'])
+        else:
+            filename = results['img_info']['filename']
+        if not is_dianchuang_bin(filename):
+            return super().__call__(results)
+
+        img = read_dianchuang_bin_bgr(filename)
+        if self.channel_order == 'rgb':
+            img = img[:, :, ::-1]
+        if self.to_float32:
+            img = img.astype(np.float32)
+
+        results['filename'] = filename
+        results['ori_filename'] = results['img_info']['filename']
+        results['img'] = img
+        results['img_shape'] = img.shape
+        results['ori_shape'] = img.shape
+        results['img_fields'] = ['img']
+        return results
 
 
 @PIPELINES.register_module()
@@ -1043,11 +1081,12 @@ class PreparePnPInput(object):
         self.BEV_H = 200
         self.BEV_W = 128
         self.type2int = {
-            'road_line':0,
+            'road_line': 0,
             'crosswalk': 1,
+            'crossing': 1,
             'lane_divider': 0,
             'dashed_lane': 0,
-            'solid_lane': 2
+            'solid_lane': 2,
         }
         # print("ready for pnp input")
         # if local_mode:
@@ -1115,16 +1154,15 @@ class PreparePnPInput(object):
 
 
     def __call__(self, result):
-        if result['version'] in [0, 1, 4]:
-            result['bev_map'] = np.zeros((3, 200, 128), dtype=np.float32)
-            result['instance_map'] = np.zeros((1, 200, 128), dtype=np.float32)
-            return result
-        elif result['version'] in [2, 3]:
+        lanes = result.get('lanes') or []
+        # Rasterize whenever polylines exist (qirui/waymo GT, or FastBEV
+        # autolabels on beijing/nv/dianchuang). Version 0/1/4 used to skip
+        # even if lanes were filled, which blocked lane autolabel training.
+        if lanes:
             bev_map, instance_map = self.get_waymo_map(result)
-            result['bev_map'] = bev_map
-            # import cv2
-            # cv2.imwrite("/root/ziyi/product_e2e_demo-main-fastbev/fastbev/train/fastbev/work_dirs/bev.jpg", bev_map[0]*255)
-            # breakpoint()
-            result['instance_map'] = instance_map
-
+        else:
+            bev_map = np.zeros((3, 200, 128), dtype=np.float32)
+            instance_map = np.zeros((1, 200, 128), dtype=np.float32)
+        result['bev_map'] = bev_map
+        result['instance_map'] = instance_map
         return result

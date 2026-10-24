@@ -274,6 +274,29 @@ class NuScenesDataset(Custom3DDataset):
             "nv": 4,
         }
 
+    def _adj_timestamp(self, item):
+        if isinstance(item, int):
+            return self.data_infos[item]['timestamp']
+        if isinstance(item, dict):
+            if 'timestamp' in item:
+                return item['timestamp']
+            for cam in (item.get('cams') or {}).values():
+                if isinstance(cam, dict) and 'timestamp' in cam:
+                    return cam['timestamp']
+        return 0
+
+    def _sort_adj_nearest_first(self, adj_list, adjacent):
+        """Order prev/next so index 0 is the nearest neighbour in time.
+
+        Qirui prev is stored farthest-first; dianchuang is nearest-first.
+        Sorting makes train/test_adj_ids=[0, 1, 2] mean t-0.1s / t-0.2s /
+        t-0.3s (10 Hz) on both.
+        """
+        if not adj_list:
+            return adj_list
+        reverse = (adjacent == 'prev')
+        return sorted(adj_list, key=self._adj_timestamp, reverse=reverse)
+
 
     def get_cat_ids(self, idx):
         """Get category distribution of single scene.
@@ -386,7 +409,7 @@ class NuScenesDataset(Custom3DDataset):
         input_dict = dict(
             sample_idx=info['token'],
             pts_filename=info['lidar_path'],
-            sweeps=info['sweeps'],
+            # sweeps=info['sweeps'],
             timestamp=info['timestamp'] / 1e6,
             ego_vel=info['velo'],
             vis_info=vis_info,
@@ -455,14 +478,22 @@ class NuScenesDataset(Custom3DDataset):
             if self.sequential:
                 adjacent_type_list = []
                 adjacent_id_list = []
-                if version == "beijing" or version=="waymo":
+                # beijing(dianchuang) 数据在转换时若写了真实 ego 位姿
+                # (ego_pose_valid=True)，走与 qirui/nusc 相同的时序相邻帧路径：
+                # 用 egoadj2egocurr 把历史帧相机外参变换到当前自车系后做多帧 BEV 融合。
+                # 否则(旧数据无位姿，ego2global 为单位阵)保持"复制当前帧"的旧行为，
+                # 避免用单位阵位姿把不同位置的历史帧错误对齐。waymo 维持原短路行为。
+                beijing_dup = (version == "beijing") and not info.get(
+                    'ego_pose_valid', False)
+                seq_dup = (version == "waymo") or beijing_dup
+                if seq_dup:
                     # 使用深拷贝，避免浅拷贝导致 RandomFlip3D 修改时影响所有帧
                     image_paths = copy.deepcopy(image_paths) * self.n_times
                     lidar2img_rts = [copy.deepcopy(x) for _ in range(self.n_times) for x in lidar2img_rts]
                     ego2img_augs = [copy.deepcopy(x) for _ in range(self.n_times) for x in ego2img_augs]
                     ego2cam_rts = copy.deepcopy(ego2cam_rts) * self.n_times
                 for time_id in range(1, self.n_times):
-                    if version == "beijing" or version=="waymo":
+                    if seq_dup:
                         break
                     if info['prev'] is None or len(info['prev'])==0:
                         adjacent = 'prev' if info['next'] is None else 'next'
@@ -483,43 +514,50 @@ class NuScenesDataset(Custom3DDataset):
                             assert len(self.train_adj_ids) == self.n_times - 1
                             select_id = self.train_adj_ids[time_id-1]
                             assert self.min_interval <= select_id <= self.max_interval
-                            adjacent = {True: 'prev', False: 'next'}[select_id > 0]
+                            adjacent = {True: 'prev', False: 'next'}[select_id >= 0]
                         else:
                             adjacent = np.random.choice(['prev', 'next'])
 
                     if type(info[adjacent]) is list:
+                        adj_list = self._sort_adj_nearest_first(
+                            info[adjacent], adjacent)
                         # stage: test
                         if self.test_mode:
-                            if len(info[adjacent]) <= self.min_interval:
-                                select_id = len(info[adjacent]) - 1
+                            if len(adj_list) <= self.min_interval:
+                                select_id = len(adj_list) - 1
                             elif self.test_adj_ids is not None:
                                 assert len(self.test_adj_ids) == self.n_times - 1
                                 select_id = self.test_adj_ids[time_id-1]
                                 assert self.min_interval <= select_id <= self.max_interval
-                                select_id = min(abs(select_id), len(info[adjacent])-1)
+                                select_id = min(abs(select_id), len(adj_list)-1)
                             else:
                                 assert self.min_interval >= 0 and self.max_interval >= 0, "single direction only here"
                                 select_id_step = (self.max_interval+self.min_interval) // self.n_times
-                                select_id = min(self.min_interval + select_id_step * time_id, len(info[adjacent])-1)
+                                select_id = min(self.min_interval + select_id_step * time_id, len(adj_list)-1)
                         # stage: train
                         else:
-                            if len(info[adjacent]) <= self.min_interval:
-                                select_id = len(info[adjacent]) - 1
+                            if len(adj_list) <= self.min_interval:
+                                select_id = len(adj_list) - 1
                             elif self.train_adj_ids is not None:
                                 assert len(self.train_adj_ids) == self.n_times - 1
                                 select_id = self.train_adj_ids[time_id-1]
                                 assert self.min_interval <= select_id <= self.max_interval
-                                select_id = min(abs(select_id), len(info[adjacent])-1)
+                                select_id = min(abs(select_id), len(adj_list)-1)
                             else:
                                 assert self.min_interval >= 0 and self.max_interval >= 0, "single direction only here"
                                 select_id = np.random.choice([adj_id for adj_id in range(
-                                    min(self.min_interval, len(info[adjacent])),
-                                    min(self.max_interval, len(info[adjacent])))])
-                        info_adj = info[adjacent][select_id]
+                                    min(self.min_interval, len(adj_list)),
+                                    min(self.max_interval, len(adj_list)))])
+                        info_adj = adj_list[select_id]
                         if self.verbose:
                             print(' get_data_info: ', 'time_id: ', time_id, adjacent, select_id)
                     else:
                         info_adj = info[adjacent]
+
+                    # dianchuang 早期转换脚本的 prev/next 存的是 data_infos 下标，
+                    # 兼容处理：整数下标 -> 取对应 info dict
+                    if isinstance(info_adj, int):
+                        info_adj = self.data_infos[info_adj]
 
                     adjacent_type_list.append(adjacent)
                     adjacent_id_list.append(select_id)
@@ -626,16 +664,18 @@ class NuScenesDataset(Custom3DDataset):
         info = self.data_infos[index]
         version = info['version']
 
+        # Copy before yaw flip: in-place negate used to invert boxes every epoch.
         # [x, y, z, l, w, h, yaw]
-        if len(info['gt_boxes']) != 0:
-            info['gt_boxes'][:, 6] = -info['gt_boxes'][:, 6]
+        gt_boxes = np.array(info['gt_boxes'], copy=True)
+        if gt_boxes.size == 0:
+            gt_boxes = gt_boxes.reshape(0, 7)
         else:
-            info['gt_boxes'] = info['gt_boxes'].reshape(0, 9)
+            gt_boxes[:, 6] = -gt_boxes[:, 6]
 
         if version == "nusc" or version == "qirui" or version == "nv":
-            info['gt_boxes'] = transform_boxes_lidar_to_ego(info['gt_boxes'], lidar2ego)
-        
-        gt_bboxes_3d = info['gt_boxes']
+            gt_boxes = transform_boxes_lidar_to_ego(gt_boxes, lidar2ego)
+
+        gt_bboxes_3d = gt_boxes
         gt_names_3d = info['gt_names']
         gt_labels_3d = []
         for cat in gt_names_3d:
@@ -652,6 +692,11 @@ class NuScenesDataset(Custom3DDataset):
             gt_velocity = info['gt_velocity']
             nan_mask = np.isnan(gt_velocity[:, 0])
             gt_velocity[nan_mask] = [0.0, 0.0]
+            gt_bboxes_3d = np.concatenate([gt_bboxes_3d, gt_velocity], axis=-1)
+        elif gt_bboxes_3d.shape[-1] == 7:
+            # beijing / dianchuang: already ego-frame 7-d; pad vx,vy so mixed
+            # qirui+dianchuang batches share box_dim=9.
+            gt_velocity = np.zeros([gt_bboxes_3d.shape[0], 2], dtype=gt_bboxes_3d.dtype)
             gt_bboxes_3d = np.concatenate([gt_bboxes_3d, gt_velocity], axis=-1)
 
         # the nuscenes box center is [0.5, 0.5, 0.5], we change it to be

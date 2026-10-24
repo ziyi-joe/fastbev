@@ -60,13 +60,16 @@ class MultiViewPipeline:
         results['img'] = imgs
         global dump_id
         if dump_id is not None:
-            dump_path = f"{dump_dir}/{dump_id}"
-            if not os.path.exists(dump_path):
-                os.makedirs(dump_path)
+            # Prefer per-sample dump_id so DataLoader workers do not share a
+            # process-local counter (which would collide / go out of order).
+            cur_id = results.get('dump_id', dump_id)
+            dump_path = f"{dump_dir}/{cur_id}"
+            os.makedirs(dump_path, exist_ok=True)
             np.save(f"{dump_path}/img.npy", imgs[0])
-            dump_id += 1
-            if dump_id > 1000:
-                assert False
+            if 'dump_id' not in results:
+                dump_id += 1
+                if dump_id > 1000:
+                    assert False
         # resort 2d box by random ids
         if 'gt_bboxes' in results.keys():
             gt_bboxes = self.__sort_list(results['gt_bboxes'], ids_list)

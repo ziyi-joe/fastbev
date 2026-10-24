@@ -77,6 +77,64 @@ def get_system_aeb_level(cam_output):
     return int(max(levels)) if levels else 0
 
 
+def estimate_abs_velocity(compensated_history, times, max_abs_vel=40.0):
+    """Fit object absolute velocity in the current ego frame.
+
+    ``compensated_history`` is already ego-motion compensated, so a parked
+    car should stay put and a moving car traces a line. Short windows at
+    30 fps are dominated by detection jitter / ID switches; gate those.
+    """
+    xs = np.asarray(compensated_history[:, 0], dtype=np.float64)
+    ys = np.asarray(compensated_history[:, 1], dtype=np.float64)
+    times = np.asarray(times, dtype=np.float64)
+    n = len(times)
+    if n < 2:
+        return 0.0, 0.0
+    dt_span = float(times[-1] - times[0])
+    if abs(dt_span) < 1e-6:
+        return 0.0, 0.0
+
+    disp = float(np.hypot(xs[-1] - xs[0], ys[-1] - ys[0]))
+    # Parked / jitter: displacement below ~1.2 m/s over the window
+    if disp < max(0.5, 1.2 * abs(dt_span)):
+        return 0.0, 0.0
+
+    disp_vx = (xs[-1] - xs[0]) / dt_span
+    disp_vy = (ys[-1] - ys[0]) / dt_span
+
+    sum_t = np.sum(times)
+    sum_t_sq = np.sum(times ** 2)
+    denom = n * sum_t_sq - sum_t ** 2
+    if abs(denom) < 1e-6:
+        abs_vx, abs_vy = disp_vx, disp_vy
+    else:
+        abs_vx = (n * np.sum(times * xs) - sum_t * np.sum(xs)) / denom
+        abs_vy = (n * np.sum(times * ys) - sum_t * np.sum(ys)) / denom
+
+    ls_speed = float(np.hypot(abs_vx, abs_vy))
+    disp_speed = float(np.hypot(disp_vx, disp_vy))
+    # LS inflated by a single jump (ID switch) → trust endpoints
+    if ls_speed > disp_speed * 1.8 + 2.0:
+        abs_vx, abs_vy = disp_vx, disp_vy
+        ls_speed = disp_speed
+
+    x0 = xs.mean() - abs_vx * times.mean()
+    y0 = ys.mean() - abs_vy * times.mean()
+    rmse = float(np.sqrt(np.mean((xs - (abs_vx * times + x0)) ** 2
+                                 + (ys - (abs_vy * times + y0)) ** 2)))
+    if rmse > 1.2:
+        if disp < max(0.8, 2.0 * abs(dt_span)):
+            return 0.0, 0.0
+        abs_vx, abs_vy = disp_vx, disp_vy
+        ls_speed = disp_speed
+
+    if ls_speed > max_abs_vel and ls_speed > 1e-6:
+        s = max_abs_vel / ls_speed
+        abs_vx *= s
+        abs_vy *= s
+    return float(abs_vx), float(abs_vy)
+
+
 def cal_cam_output(bbox_infos,
                    ego_vels,
                    ego_yawrates,
@@ -180,6 +238,8 @@ def cal_cam_output(bbox_infos,
                 break
         rel_vel_x = 0.0
         rel_vel_y = 0.0
+        abs_vel_x = 0.0
+        abs_vel_y = 0.0
         ttc = 99.0
         # 有历史才计算速度
         if matched_track and len(matched_track['history']) >= 2:
@@ -200,46 +260,33 @@ def cal_cam_output(bbox_infos,
             # 当前帧自车速度
             curr_ego_v = ego_vels[cur_t]
             if len(times) > 1:
-                xs = compensated_history[:, 0]
-                ys = compensated_history[:, 1]
-                # 最小二乘计算速度：v = (N*sum(xy) - sum(x)*sum(y)) / (N*sum(xx) - sum(x)^2)
-                n = len(times)
-                sum_t = np.sum(times)
-                sum_t_sq = np.sum(times**2)
-                denominator = n * sum_t_sq - sum_t**2
-                if abs(denominator) < 1e-6:
-                    # 所有历史点时间戳相同，无法估计速度，保持默认安全值
-                    pass
-                else:
-                    # 计算绝对速度
-                    abs_vel_x = (n * np.sum(times * xs) - sum_t * np.sum(xs)) / denominator
-                    abs_vel_y = (n * np.sum(times * ys) - sum_t * np.sum(ys)) / denominator
-                    # 计算相对速度
-                    rel_vel_x = abs_vel_x - curr_ego_v
-                    rel_vel_y = abs_vel_y  # 自车横向速度忽略不计
+                abs_vel_x, abs_vel_y = estimate_abs_velocity(
+                    compensated_history, times)
+                rel_vel_x = abs_vel_x - curr_ego_v
+                rel_vel_y = abs_vel_y
 
-                    # 纵向TTC与5档AEB分类
-                    if bbox[0] > 0 and abs(bbox[1]) < front_thresh and rel_vel_x < 0:
-                        # TTC = 距离 / 相对接近速度（rel_vel_x < 0 保证TTC为正）
-                        ttc = bbox[0] / (-rel_vel_x)
-                        if ttc <= ttc_b3:
-                            aeb_level = 5   # B3: 紧急全刹
-                        elif ttc <= ttc_b2:
-                            aeb_level = 4   # B2: 中度刹车
-                        elif ttc <= ttc_b1:
-                            aeb_level = 3   # B1: 部分刹车
-                        elif ttc <= ttc_w2:
-                            aeb_level = 2   # W2: 强提醒
-                        elif ttc <= ttc_w1:
-                            aeb_level = 1   # W1: 软提醒
+                # 纵向TTC与5档AEB分类
+                if bbox[0] > 0 and abs(bbox[1]) < front_thresh and rel_vel_x < 0:
+                    # TTC = 距离 / 相对接近速度（rel_vel_x < 0 保证TTC为正）
+                    ttc = bbox[0] / (-rel_vel_x)
+                    if ttc <= ttc_b3:
+                        aeb_level = 5   # B3: 紧急全刹
+                    elif ttc <= ttc_b2:
+                        aeb_level = 4   # B2: 中度刹车
+                    elif ttc <= ttc_b1:
+                        aeb_level = 3   # B1: 部分刹车
+                    elif ttc <= ttc_w2:
+                        aeb_level = 2   # W2: 强提醒
+                    elif ttc <= ttc_w1:
+                        aeb_level = 1   # W1: 软提醒
 
-                    # 横向cut-in威胁检测
-                    if (bbox[0] > 0
-                            and abs(bbox[1]) >= front_thresh
-                            and abs(bbox[1]) < lateral_zone_y
-                            and abs(rel_vel_y) > lateral_vel_thresh
-                            and np.sign(rel_vel_y) == -np.sign(bbox[1])):
-                        aeb_level = max(aeb_level, lateral_threat_level)
+                # 横向cut-in威胁检测
+                if (bbox[0] > 0
+                        and abs(bbox[1]) >= front_thresh
+                        and abs(bbox[1]) < lateral_zone_y
+                        and abs(rel_vel_y) > lateral_vel_thresh
+                        and np.sign(rel_vel_y) == -np.sign(bbox[1])):
+                    aeb_level = max(aeb_level, lateral_threat_level)
 
         # 向后兼容别名
         main_obstacle = aeb_level >= 1
@@ -252,6 +299,8 @@ def cal_cam_output(bbox_infos,
             'Obstacle_Height': float(bbox[5]),
             'Obstacle_Rel_Vel_X': float(rel_vel_x),
             'Obstacle_Rel_Vel_Y': float(rel_vel_y),
+            'Obstacle_Abs_Vel_X': float(abs_vel_x),
+            'Obstacle_Abs_Vel_Y': float(abs_vel_y),
             'Obstacle_TTC': float(ttc),
             'Obstacle_type': type,
             'AEB_level': int(aeb_level),
@@ -265,7 +314,8 @@ def cal_cam_output(bbox_infos,
         final_output_list.append(obj_data)
     # final_output_list.sort(key=lambda x: x['Obstacle_TTC'])
     keys = ['Obstacle_Pos_X', 'Obstacle_Pos_Y', 'Obstacle_Rel_Vel_X',
-            'Obstacle_Rel_Vel_Y', 'Obstacle_type', 'Obstacle_Width',
+            'Obstacle_Rel_Vel_Y', 'Obstacle_Abs_Vel_X', 'Obstacle_Abs_Vel_Y',
+            'Obstacle_type', 'Obstacle_Width',
             'Obstacle_Height', 'Obstacle_TTC',
             'AEB_level', 'Main_obstacle', 'Dangerous_obstacle']
     if vis_mode:

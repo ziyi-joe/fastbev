@@ -4,7 +4,9 @@ import os
 import warnings
 
 import mmcv
+import numpy as np
 import torch
+from tqdm import tqdm
 from mmcv import Config, DictAction
 from mmcv.cnn import fuse_conv_bn
 from mmcv.parallel import MMDataParallel, MMDistributedDataParallel
@@ -35,6 +37,28 @@ except ImportError:
 CLASSES = ('car', 'truck', 'trailer', 'bus', 'construction_vehicle',
                'bicycle', 'motorcycle', 'pedestrian', 'traffic_cone',
                'barrier')
+
+
+class DumpIndexDataset(torch.utils.data.Dataset):
+    """Run the original test pipeline but stamp a per-sample dump_id.
+
+    DataLoader workers each have their own copy of a module-level counter, so
+    dump paths must come from the sample itself rather than a shared increment.
+    """
+
+    def __init__(self, dataset, indices):
+        self.dataset = dataset
+        self.indices = list(indices)
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, dump_id):
+        src_idx = int(self.indices[dump_id])
+        input_dict = self.dataset.get_data_info(src_idx)
+        input_dict['dump_id'] = int(dump_id)
+        self.dataset.pre_pipeline(input_dict)
+        return self.dataset.pipeline(input_dict)
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -88,6 +112,16 @@ def parse_args():
         'workers, available when gpu-collect is not specified')
     parser.add_argument('--seed', type=int, default=0, help='random seed')
     parser.add_argument(
+        '--max-frames',
+        type=int,
+        default=500,
+        help='number of consecutive frames to dump from the start of the pkl')
+    parser.add_argument(
+        '--workers',
+        type=int,
+        default=8,
+        help='DataLoader workers for image loading (dump paths are per-sample)')
+    parser.add_argument(
         '--deterministic',
         action='store_true',
         help='whether to set deterministic options for CUDNN backend.')
@@ -133,8 +167,6 @@ def parse_args():
         args.eval_options = args.options
     return args
 
-import torch
-import numpy as np
 
 def main():
     args = parse_args()
@@ -175,7 +207,7 @@ def main():
         init_dist(args.launcher, **cfg.dist_params)
 
     test_dataloader_default_args = dict(
-        samples_per_gpu=1, workers_per_gpu=2, dist=distributed, shuffle=False)
+        samples_per_gpu=1, workers_per_gpu=args.workers, dist=distributed, shuffle=False)
 
     # in case the test dataset is concatenated
     if isinstance(cfg.data.test, dict):
@@ -195,13 +227,32 @@ def main():
         **test_dataloader_default_args,
         **cfg.data.get('test_dataloader', {})
     }
+    test_loader_cfg['samples_per_gpu'] = 1
+    test_loader_cfg['workers_per_gpu'] = args.workers
 
     # set random seeds
     if args.seed is not None:
         set_random_seed(args.seed, deterministic=args.deterministic)
 
     # build the dataloader
-    dataset = build_dataset(cfg.data.test)
+    full_dataset = build_dataset(cfg.data.test)
+    n_total = len(full_dataset)
+    n_dump = min(args.max_frames, n_total)
+    sample_ids = np.arange(n_dump)
+    print(f'dump first {n_dump}/{n_total} consecutive frames from pkl')
+
+    dump_dir = os.environ.get('DUMP_DIR', None)
+    if dump_dir:
+        os.makedirs(dump_dir, exist_ok=True)
+        np.save(os.path.join(dump_dir, 'sample_ids.npy'), sample_ids)
+        with open(os.path.join(dump_dir, 'sample_ids.txt'), 'w') as f:
+            f.write('dump_id\tdataset_index\n')
+            for dump_i, ds_i in enumerate(sample_ids):
+                f.write(f'{dump_i}\t{int(ds_i)}\n')
+        print(f'saved sample index mapping to {dump_dir}/sample_ids.txt')
+
+    dataset = DumpIndexDataset(full_dataset, sample_ids)
+    print(f'using {args.workers} dataloader workers')
     data_loader = build_dataloader(dataset, **test_loader_cfg)
 
     # TODO： hard code
@@ -225,29 +276,24 @@ def main():
     if 'CLASSES' in checkpoint.get('meta', {}):
         model.CLASSES = checkpoint['meta']['CLASSES']
     else:
-        model.CLASSES = dataset.CLASSES
+        model.CLASSES = full_dataset.CLASSES
     # palette for visualization in segmentation tasks
     if 'PALETTE' in checkpoint.get('meta', {}):
         model.PALETTE = checkpoint['meta']['PALETTE']
-    elif hasattr(dataset, 'PALETTE'):
+    elif hasattr(full_dataset, 'PALETTE'):
         # segmentation dataset has `PALETTE` attribute
-        model.PALETTE = dataset.PALETTE
+        model.PALETTE = full_dataset.PALETTE
 
     model = MMDataParallel(model, device_ids=cfg.gpu_ids)
 
-    import numpy as np
-    from tqdm import tqdm
     print("ready to infer")
     model.eval()
     all_preds = []
     all_gts = []
 
-    for i, data in tqdm(enumerate(data_loader)):
+    for data in tqdm(data_loader, total=n_dump):
         with torch.no_grad():
             result = model(return_loss=False, rescale=True, **data)[0]
-            
-        if i > 1000:
-            break
 
 
 

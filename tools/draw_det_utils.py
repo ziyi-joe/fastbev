@@ -238,30 +238,112 @@ def write_text(img, text, pos):
     return img
 
 
+TTC_RISK_THR = 4.0  # matches infer_config ttc_w1
+DANGER_COLOR = (0, 0, 255)  # BGR red
+
+
+def match_obstacle_index(box_xy, cam_output, max_dist=1.5):
+    """Match a detection to cam_output by ego (x, y). cam_output is det_thresh-filtered."""
+    if cam_output is None:
+        return None
+    xs = cam_output.get('Obstacle_Pos_X', None)
+    if xs is None or len(xs) == 0:
+        return None
+    xs = np.asarray(xs, dtype=np.float64)
+    ys = np.asarray(cam_output['Obstacle_Pos_Y'], dtype=np.float64)
+    dist = np.hypot(xs - float(box_xy[0]), ys - float(box_xy[1]))
+    j = int(np.argmin(dist))
+    if dist[j] <= max_dist:
+        return j
+    return None
+
+
+def collect_obstacle_vis(boxes, cam_output, ttc_risk_thr=TTC_RISK_THR):
+    """Align TTC risk / velocity / TTC with a box list.
+
+    Returns:
+        danger_flags (list[bool]), velocities (list[tuple|None]), ttcs (list[float|None])
+        velocities entries are (vx, vy, speed) in the current ego frame
+        (absolute / world speed after ego-motion compensation).
+    """
+    if boxes is None:
+        return [], [], []
+    if hasattr(boxes, 'tensor'):
+        if len(boxes.tensor) == 0:
+            return [], [], []
+        xy = boxes.tensor.detach().cpu().numpy()[:, :2]
+    else:
+        arr = np.asarray(boxes)
+        if len(arr) == 0:
+            return [], [], []
+        xy = arr[:, :2]
+    n = len(xy)
+    danger_flags = [False] * n
+    velocities = [None] * n
+    ttcs = [None] * n
+    if cam_output is None or len(cam_output.get('Obstacle_Pos_X', [])) == 0:
+        return danger_flags, velocities, ttcs
+    aeb_list = cam_output.get('AEB_level', None)
+    for i in range(n):
+        j = match_obstacle_index(xy[i], cam_output)
+        if j is None:
+            continue
+        if 'Obstacle_Abs_Vel_X' in cam_output:
+            vx = float(cam_output['Obstacle_Abs_Vel_X'][j])
+            vy = float(cam_output['Obstacle_Abs_Vel_Y'][j])
+        else:
+            vx = float(cam_output['Obstacle_Rel_Vel_X'][j])
+            vy = float(cam_output['Obstacle_Rel_Vel_Y'][j])
+        ttc = float(cam_output['Obstacle_TTC'][j])
+        aeb = int(aeb_list[j]) if aeb_list is not None else 0
+        velocities[i] = (vx, vy, float(np.hypot(vx, vy)))
+        ttcs[i] = ttc
+        danger_flags[i] = bool(aeb >= 1 or ttc < ttc_risk_thr)
+    return danger_flags, velocities, ttcs
+
+
+def draw_overlay_text(img, text, org, color=(0, 255, 255), font_scale=0.6, thickness=2):
+    """Draw text with a dark background so it stays readable on the image."""
+    x, y = int(org[0]), int(org[1])
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+    y = max(th + 4, min(y, img.shape[0] - baseline - 2))
+    x = max(0, min(x, img.shape[1] - tw - 1))
+    cv2.rectangle(img, (x - 2, y - th - 4), (x + tw + 2, y + baseline + 2),
+                  (0, 0, 0), -1)
+    cv2.putText(img, text, (x, y), font, font_scale, color, thickness,
+                cv2.LINE_AA)
+    return img
+
+
+# BGR. 0-3 match dianchuang: big_car / small_car / pedestrian / general_object
 color_map = {
-    0: (255, 255, 0),   # 亮黄 (Yellow) - car
-    1: (0, 255, 255),   # 青色 (Cyan)   - 
-    2: (255, 0, 255),   # 品红 (Magenta)- 
-    3: (0, 255, 0),     # 纯绿 (Green)  - 
-    4: (0, 0, 255),     # 纯蓝 (Blue)   - 
-    5: (255, 0, 0),     # 纯红 (Red)    - 
-    6: (255, 165, 0),   # 橙色 (Orange) - motocycle
-    7: (128, 0, 128),   # 深紫 (Purple) - bicycle
-    8: (0, 128, 128),   # 深青 (Teal)   - ped
-    9: (128, 128, 128)  # 灰色 (Gray)   - traffic cone
+    0: (0, 165, 255),     # orange - big_car
+    1: (0, 255, 255),     # yellow - small_car
+    2: (255, 0, 255),     # magenta - pedestrian
+    3: (0, 255, 0),       # green - general_object
+    4: (0, 0, 255),       # red
+    5: (255, 0, 0),       # blue
+    6: (255, 165, 0),     # orange
+    7: (128, 0, 128),     # purple
+    8: (0, 128, 128),     # teal
+    9: (128, 128, 128),   # gray
 }
 
+CLASS_NAMES = ['big_car', 'small_car', 'pedestrian', 'general_object']
 
-def det_post_process(pts_bbox, img, lidar2camera, intrinsic, info, ego_cur_vel=0.0, cam_output=None):
+
+def det_post_process(pts_bbox, img, lidar2camera, intrinsic, info, ego_cur_vel=0.0, cam_output=None, box_thickness=4):
     from mmdet3d.core import bbox3d2result
     from mmdet3d.core.bbox.structures.lidar_box3d import LiDARInstance3DBoxes as LB
     import numpy as np
     draw_boxes_indexes_img_view = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5),
                                    (5, 6), (6, 7), (7, 4), (0, 4), (1, 5),
                                    (2, 6), (3, 7)]
-    color_map = {0: (255, 255, 0), 1: (0, 255, 255)}
+    # color_map = {0: (255, 255, 0), 1: (0, 255, 255)}
 
     corners_ego = pts_bbox['boxes_3d'].corners.numpy()
+    # label = pts_bbox['labels_3d']
     corners_ego = corners_ego.reshape(-1, 3)
     pred_flag = np.ones((corners_ego.shape[0] // 8, ), dtype=np.bool)
 
@@ -274,29 +356,20 @@ def det_post_process(pts_bbox, img, lidar2camera, intrinsic, info, ego_cur_vel=0
         corners_camera = lidar2camera_coords(corners_ego, lidar2camera)
         corners_camera = corners_camera.reshape(-1, 8, 3)
 
-        # 2. 投影到图像平面（用于文字显示位置计算）
-        corners_img_flat, _ = project_camera_to_img(corners_ego, intrinsic)
-        corners_img_for_text = corners_img_flat.reshape(-1, 8, 2).astype(np.int)
+        danger_flags, velocities, ttcs = collect_obstacle_vis(
+            pts_bbox['boxes_3d'], cam_output)
+        vis_scale = max(img_height / 400.0, 0.6)
+        font_scale = 0.55 * vis_scale
+        text_thickness = max(1, int(round(2 * vis_scale)))
+        danger_thickness = max(box_thickness + 1, int(round(box_thickness * 1.4)))
 
-        cam_idx = 0
         for aid in range(corners_camera.shape[0]):
-            is_dangerous = False
-            if cam_output is not None:
-                vx = cam_output['Obstacle_Rel_Vel_X'][cam_idx]
-                vy = cam_output['Obstacle_Rel_Vel_Y'][cam_idx]
-                vel = np.sqrt(vx**2 + vy**2)
-                pos = ((corners_img_for_text[aid][0] + corners_img_for_text[aid][1]) / 2.0).astype(np.int64)
-                ttc = cam_output['Obstacle_TTC'][cam_idx]
-                # 只是为了可视化临时取3.0阈值，后续根据实际需求调整
-                if ttc < 3.0:
-                    is_dangerous = True
-                img = write_text(img, f"{vel:.1f}m/s", pos + np.array([-20, -80]))
-                cam_idx += 1
-
-            # color = color_map[pts_bbox['labels_3d'][aid].item()]
+            is_dangerous = bool(danger_flags[aid]) if aid < len(danger_flags) else False
+            label_id = int(pts_bbox['labels_3d'][aid].item())
+            color = DANGER_COLOR if is_dangerous else color_map.get(label_id, (0, 0, 255))
+            edge_thickness = danger_thickness if is_dangerous else box_thickness
             # 3. 绘制每条边，使用正确的裁剪逻辑
             for index in draw_boxes_indexes_img_view:
-                color = color_map[int(pred_flag[aid])] if not is_dangerous else (0, 0, 255)
 
                 p1_cam = corners_camera[aid, index[0]]
                 p2_cam = corners_camera[aid, index[1]]
@@ -317,7 +390,27 @@ def det_post_process(pts_bbox, img, lidar2camera, intrinsic, info, ego_cur_vel=0
                         p1_img, p2_img, img_width, img_height)
 
                     if should_draw:
-                        cv2.line(img, tuple(p1_img), tuple(p2_img), color=color, thickness=4)
+                        cv2.line(img, tuple(p1_img), tuple(p2_img),
+                                 color=color, thickness=edge_thickness)
+
+            # 速度 / TTC 标在投影框上方
+            pts_img, valid = project_camera_to_img(corners_camera[aid], intrinsic)
+            vis_pts = pts_img[valid]
+            if vis_pts.shape[0] == 0:
+                continue
+            text_parts = []
+            if aid < len(velocities) and velocities[aid] is not None:
+                vx, vy, vel = velocities[aid]
+                text_parts.append(f'{vel:.1f}m/s')
+            if aid < len(ttcs) and ttcs[aid] is not None and ttcs[aid] < 90:
+                text_parts.append(f'TTC={ttcs[aid]:.1f}s')
+            if text_parts:
+                pos_x = int(np.mean(vis_pts[:, 0]))
+                pos_y = int(np.min(vis_pts[:, 1])) - int(8 * vis_scale)
+                draw_overlay_text(
+                    img, ' '.join(text_parts), (pos_x, pos_y),
+                    color=DANGER_COLOR if is_dangerous else (0, 255, 255),
+                    font_scale=font_scale, thickness=text_thickness)
 
         imgs.append(img)
     return imgs
