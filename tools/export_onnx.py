@@ -99,6 +99,7 @@ def export_onnx(model, data, name, export_2d=False, export_3d=False):
     # Prepare dummy inputs (modify according to your model's input format)
     # img_metas = val_dataset['img_metas']
     # img = val_dataset['img']
+    saved_paths = []
 
     # 导出2D模型    # backbone + neck + neck_fuse
     if export_2d:
@@ -117,7 +118,8 @@ def export_onnx(model, data, name, export_2d=False, export_3d=False):
         onnx_model_2d = onnx.load(onnx_path_2d)
         onnx.checker.check_model(onnx_model_2d)
         simplified_model_2d, check_ok = simplify(onnx_model_2d)
-        onnx.save_model(simplified_model_2d, f'/data_nas/ziyi/onnx/{name}_2d_model.onnx')
+        onnx.save_model(simplified_model_2d, onnx_path_2d)
+        saved_paths.append(onnx_path_2d)
 
     # 导出3D模型
     if export_3d:
@@ -140,7 +142,12 @@ def export_onnx(model, data, name, export_2d=False, export_3d=False):
         # 检查ONNX模型
         onnx.checker.check_model(onnx_model_3d)
         simplified_model_3d, check_ok = simplify(onnx_model_3d)
-        onnx.save_model(simplified_model_3d, f'/data_nas/ziyi/onnx/{name}_3d_model.onnx')
+        onnx.save_model(simplified_model_3d, onnx_path_3d)
+        saved_paths.append(onnx_path_3d)
+
+    print('ONNX export path:')
+    for path in saved_paths:
+        print(f'  {path}')
 
 if __name__ == '__main__':
     main()

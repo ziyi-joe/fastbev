@@ -2,7 +2,7 @@
 """Qirui + Dianchuang0828 pseudo-GT finetune of FastBEV r18 256x704.
 
 Inherits the paper train config. Mixes Qirui LMDB with Sparse4D pseudo labels
-on dianchuang rgb (704x256, 10 Hz). Loads from work_dirs/0607/epoch_30.pth.
+on dianchuang rgb (704x256, 10 Hz). Loads from work_dirs/0921/epoch_4.pth.
 
 DC is ~2.4k frames vs ~400k Qirui; repeat the DC pkl so target-domain samples
 are a non-trivial fraction of each epoch (override with env DC_REPEAT).
@@ -11,9 +11,9 @@ import os
 
 _base_ = ['./fastbev_m0_r18_s256x704_v128x128x4_c192_d2_f4_train.py']
 
-dc_train = '/data1/ziyi/fastbev_train_data/0920_dianchuang_data.lmdb'  # 80600, with lanes
+dc_train = '/data_nas/ziyi/dianchuang_data/fastbev_train_1014/1014_dianchuang_data.lmdb'  # 80600, with lanes
 dc_val = '/data1/ziyi/dianchuang_data/fastbev_test.pkl'
-dc_repeat = int(os.environ.get('DC_REPEAT', '6'))
+dc_repeat = int(os.environ.get('DC_REPEAT', '1'))
 
 point_cloud_range = [0, -25.6, -5, 100.0, 25.6, 3]
 class_names = ['big_car', 'small_car', 'pedestrian', 'general_object']
@@ -75,10 +75,11 @@ test_pipeline = [
 data = dict(
     train=dict(
         pipeline=train_pipeline,
-        ann_file=[
-            '/data1/ziyi/qirui_train.lmdb',
-            '/data1/ziyi/qirui_train2.lmdb',
-        ] + [dc_train] * dc_repeat,
+        # ann_file=[
+        #     '/data1/ziyi/qirui_train.lmdb',
+        #     '/data1/ziyi/qirui_train2.lmdb',
+        # ] + [dc_train] * dc_repeat,
+        ann_file = dc_train,
         filter_empty_gt=False,
         with_box2d=False,
     ),
@@ -96,21 +97,33 @@ data = dict(
     ),
 )
 
-# Finetune: 0.2x base lr, shorter schedule, start from 0607 epoch_30.
-optimizer = dict(lr=1e-4)
+# Keep general_object (label 3) in the head, but drop every GT box of that
+# class and do not train its classification channel.
+# The 3D graph's last ReLU is neck_3d/model.5, not bbox_head.convs
+# (num_convs=0). Replace that ReLU with clamp(-2, 2).
+model = dict(
+    neck_3d=dict(act_clip=2.0),
+    bbox_head=dict(ignored_labels=[3]),
+)
+
+# Second-stage finetune from 0921/epoch_4.
+# That run already decayed 1e-4 -> 5e-6 over 4 epochs: detection loss flattened,
+# lane_emb was still falling, and the lr was on the floor. load_from (not
+# resume) restarts poly at a lower base so it does not jump back toward 1e-4.
+optimizer = dict(lr=2e-5)
 lr_config = dict(
     policy='poly',
     warmup=None,
     warmup_iters=200,
     warmup_ratio=1e-5,
     power=1.0,
-    min_lr=5e-6,
+    min_lr=1e-6,
     by_epoch=False,
 )
-total_epochs = 4
+total_epochs = 6
 checkpoint_config = dict(interval=1)
 # Val is Sparse4D pseudo-GT (no nuScenes eval protocol). Skip during train.
 evaluation = dict(interval=99999999)
-load_from = '/root/ziyi/fastbev/work_dirs/0913/epoch_4.pth'
+load_from = '/root/ziyi/fastbev/work_dirs/1018/epoch_6.pth'
 resume_from = None
-work_dir = './work_dirs/0920'
+work_dir = './work_dirs/1020'

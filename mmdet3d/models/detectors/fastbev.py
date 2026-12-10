@@ -215,12 +215,17 @@ class FastBEV(BaseDetector):
 
         ###################### backbone resnet + fpn ######################
         if mode in ['test', 'train', 'test_pth']:
-            # 把所有图像统一处理
-            x = self.backbone(
-                img
-            )  # [N, 64, 64, 176], [N, 128, 32, 88], [N, 256, 16, 44], [N, 512, 8, 22]
+            # QAT replaces this subgraph. Unset qat_2d_model keeps the float path.
+            if getattr(self, 'qat_2d_model', None) is not None and mode == 'train':
+                mlvl_feats = [self._qat_forward_2d(img)]
+                features_2d = None
+                x = None
+            else:
+                x = self.backbone(
+                    img
+                )  # [N, 64, 64, 176], [N, 128, 32, 88], [N, 256, 16, 44], [N, 512, 8, 22]
             # use for vovnet
-            if isinstance(x, dict):
+            if x is not None and isinstance(x, dict):
                 tmp = []
                 for k in x.keys():
                     tmp.append(x[k])
@@ -231,18 +236,19 @@ class FastBEV(BaseDetector):
                 out = self.neck(x)
                 return out
 
-            if self.with_cp and x.requires_grad:
-                mlvl_feats = cp.checkpoint(_inner_forward, x)
-            else:
-                # 出来的H，W没变，C全部变成64
-                mlvl_feats = _inner_forward(x)
-            mlvl_feats = list(mlvl_feats)
+            if x is not None:
+                if self.with_cp and x.requires_grad:
+                    mlvl_feats = cp.checkpoint(_inner_forward, x)
+                else:
+                    # 出来的H，W没变，C全部变成64
+                    mlvl_feats = _inner_forward(x)
+                mlvl_feats = list(mlvl_feats)
 
             features_2d = None
-            if self.bbox_head_2d: # None
+            if self.bbox_head_2d and x is not None: # None
                 features_2d = mlvl_feats
 
-            if self.multi_scale_id is not None:
+            if x is not None and self.multi_scale_id is not None:
                 mlvl_feats_ = []
                 for msid in self.multi_scale_id:
                     # fpn output fusion
@@ -266,7 +272,7 @@ class FastBEV(BaseDetector):
                         mlvl_feats_.append(fuse_feats)
                     else:
                         mlvl_feats_.append(mlvl_feats[msid])
-            mlvl_feats = mlvl_feats_  # N, 64, 64, 176 -> 每一张图的2d特征
+                mlvl_feats = mlvl_feats_  # N, 64, 64, 176 -> 每一张图的2d特征
         elif mode == 'test_onnx':
             all_outputs = []
             for i in range(img.size(0)):
@@ -397,6 +403,9 @@ class FastBEV(BaseDetector):
 
         x = mlvl_volumes
         B, seq, C, X, Y = x.shape
+        # QAT 3D graph takes the four projected volumes. Float path continues below.
+        if getattr(self, 'qat_3d_model', None) is not None and mode == 'train':
+            return x, None, None, None, None
         # [bs, seq, Z*C, X, Y] -> [bs, seq*Z*C, X, Y]
         x = x.reshape(B, seq*C, X, Y)
         
@@ -445,9 +454,73 @@ class FastBEV(BaseDetector):
         else:
             return self.forward_test(img, img_metas, **kwargs)
 
+    def _qat_forward_2d(self, img):
+        """Run the 2D DAL graph on each image. The exported ONNX batch is 1."""
+        feats = []
+        for i in range(img.shape[0]):
+            out = self.qat_2d_model(img[i:i + 1])
+            if isinstance(out, (list, tuple)):
+                out = out[0]
+            feats.append(out)
+        return torch.cat(feats, dim=0)
+
+    def _qat_forward_3d(self, bev):
+        """bev is [B, 4, 256, X, Y], one DAL call per sample."""
+        cls_scores, bbox_preds, dir_preds, bev_maps, embeds = [], [], [], [], []
+        for b in range(bev.shape[0]):
+            out = self.qat_3d_model(*[bev[b:b + 1, k] for k in range(bev.shape[1])])
+            if not isinstance(out, (list, tuple)):
+                out = (out,)
+            cls_score, bbox_pred, dir_pred, bev_map, embed = out
+            cls_scores.append(cls_score)
+            bbox_preds.append(bbox_pred)
+            dir_preds.append(dir_pred)
+            bev_maps.append(bev_map)
+            embeds.append(embed)
+        return (
+            torch.cat(cls_scores, dim=0),
+            torch.cat(bbox_preds, dim=0),
+            torch.cat(dir_preds, dim=0),
+            torch.cat(bev_maps, dim=0),
+            torch.cat(embeds, dim=0),
+        )
+
+    def _forward_train_qat(
+        self, img, img_metas, gt_bboxes_3d, gt_labels_3d, version=None, **kwargs
+    ):
+        bev, _, _, _, _ = self.extract_feat(img, img_metas, "train")
+        cls_score, bbox_pred, dir_cls_preds, pred_bev_map, pred_embed = self._qat_forward_3d(bev)
+        losses = dict()
+        loss_det = self.bbox_head.loss(
+            [cls_score], [bbox_pred], [dir_cls_preds],
+            gt_bboxes_3d, gt_labels_3d, img_metas)
+        losses.update(loss_det)
+        bev_gt = kwargs.get('bev_map', None)
+        if bev_gt is not None:
+            has_lane = bev_gt.reshape(bev_gt.shape[0], -1).sum(dim=1) > 0
+            if version is not None:
+                has_lane = has_lane | (version == 2) | (version == 3)
+            bev_map_loss_mask = has_lane
+        else:
+            bev_map_loss_mask = (version == 2) | (version == 3)
+        if bev_map_loss_mask.any():
+            lane_seg_loss = 10.0 * self.lane_seg_loss(
+                pred_bev_map[bev_map_loss_mask], kwargs['bev_map'][bev_map_loss_mask])
+            lane_emb_loss = 10.0 * self.lane_emb_loss(
+                pred_embed[bev_map_loss_mask], kwargs['instance_map'][bev_map_loss_mask])
+        else:
+            lane_seg_loss = 0.0 * pred_bev_map.sum()
+            lane_emb_loss = 0.0 * pred_bev_map.sum()
+        losses.update({"lane_seg_loss": lane_seg_loss})
+        losses.update({"lane_emb_loss": lane_emb_loss})
+        return losses
+
     def forward_train(
         self, img, img_metas, gt_bboxes_3d, gt_labels_3d, gt_bev_seg=None, version=None, **kwargs
     ):
+        if getattr(self, 'qat_3d_model', None) is not None:
+            return self._forward_train_qat(
+                img, img_metas, gt_bboxes_3d, gt_labels_3d, version=version, **kwargs)
         feature_bev, valids, features_2d, pred_bev_map, pred_embed = self.extract_feat(img, img_metas, "train")
         """
         feature_bev: [(1, 256, 100, 100)]
@@ -459,7 +532,15 @@ class FastBEV(BaseDetector):
         losses = dict()
         if self.bbox_head is not None:
             x = self.bbox_head(feature_bev)
-            loss_det = self.bbox_head.loss(*x, gt_bboxes_3d, gt_labels_3d, img_metas)
+            loss_det = self.bbox_head.loss(
+                *x,
+                gt_bboxes_3d,
+                gt_labels_3d,
+                img_metas,
+                gt_bboxes_ignore=kwargs.get('gt_bboxes_ignore_3d', None),
+                gt_score_weights=kwargs.get('gt_score_weights', None),
+                is_pseudo=kwargs.get('is_pseudo', None),
+            )
             losses.update(loss_det)
             # Lane loss on samples whose raster map is nonempty (qirui/waymo
             # GT, or autolabeled beijing/nv). Empty maps stay det-only.

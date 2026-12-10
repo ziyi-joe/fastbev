@@ -423,7 +423,7 @@ def main():
         default='/data1/ziyi/dianchuang_data/sparse_4d_0920_pseudo_gt.pkl')
     ap.add_argument(
         '--calib-dir',
-        default=os.path.expanduser('~/ziyi/dianchuang_data/calib/0908'))
+        default=os.path.expanduser('~/ziyi/dianchuang_data/calib/1202'))
     ap.add_argument(
         '--lmdb-path',
         default='/data1/ziyi/fastbev_train_data/0920_dianchuang_data.lmdb')

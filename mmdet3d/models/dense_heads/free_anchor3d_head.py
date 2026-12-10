@@ -39,6 +39,13 @@ class FreeAnchor3DHead(Anchor3DHead):
                  init_cfg=None,
                  pos_loss_weight=1,
                  neg_loss_weight=1,
+                 ignored_labels=None,
+                 vel_loss_weight=0.0,
+                 vel_loss_beta=0.5,
+                 use_gt_score_weight=False,
+                 ignore_radius_m=2.0,
+                 pseudo_ignore_x_min=None,
+                 pseudo_vel_weight=0.3,
                  **kwargs):
         super().__init__(init_cfg=init_cfg, **kwargs)
         self.pre_anchor_topk = pre_anchor_topk
@@ -47,6 +54,19 @@ class FreeAnchor3DHead(Anchor3DHead):
         self.alpha = alpha
         self.pos_loss_weight = pos_loss_weight
         self.neg_loss_weight = neg_loss_weight
+        self.vel_loss_weight = float(vel_loss_weight)
+        self.vel_loss_beta = float(vel_loss_beta)
+        self.use_gt_score_weight = bool(use_gt_score_weight)
+        self.ignore_radius_m = float(ignore_radius_m)
+        self.pseudo_ignore_x_min = (
+            None if pseudo_ignore_x_min is None else float(pseudo_ignore_x_min)
+        )
+        self.pseudo_vel_weight = float(pseudo_vel_weight)
+        # Class ids kept in the head, but neither their GT nor their cls
+        # channel contributes to the detection loss.
+        self.ignored_labels = [] if ignored_labels is None else [
+            int(x) for x in ignored_labels
+        ]
 
     @force_fp32(apply_to=('cls_scores', 'bbox_preds', 'dir_cls_preds'))
     def loss(self,
@@ -56,7 +76,9 @@ class FreeAnchor3DHead(Anchor3DHead):
              gt_bboxes,
              gt_labels,
              input_metas,
-             gt_bboxes_ignore=None):
+             gt_bboxes_ignore=None,
+             gt_score_weights=None,
+             is_pseudo=None):
         """Calculate loss of FreeAnchor head.
 
         Args:
@@ -109,13 +131,45 @@ class FreeAnchor3DHead(Anchor3DHead):
         box_prob = []
         num_pos = 0
         positive_losses = []
+        vel_losses = []
+        num_vel_valid = 0
         # ipdb.set_trace()
-        for _, (anchors_, gt_labels_, gt_bboxes_, cls_prob_, bbox_preds_,
-                dir_cls_preds_) in enumerate(
-                    zip(anchors, gt_labels, gt_bboxes, cls_prob, bbox_preds,
-                        dir_cls_preds)):
+        for batch_i, (anchors_, gt_labels_, gt_bboxes_, cls_prob_, bbox_preds_,
+                      dir_cls_preds_) in enumerate(
+                          zip(anchors, gt_labels, gt_bboxes, cls_prob,
+                              bbox_preds, dir_cls_preds)):
+
+            # Track per-GT score weights through _drop_ignored_gt if enabled
+            sw_ = None
+            if (self.use_gt_score_weight and gt_score_weights is not None
+                    and batch_i < len(gt_score_weights)
+                    and gt_score_weights[batch_i] is not None):
+                sw_ = gt_score_weights[batch_i].to(
+                    device=anchors_.device, dtype=cls_prob_.dtype).reshape(-1)
+                if len(sw_) != len(gt_labels_):
+                    sw_ = None
+            if self.ignored_labels and gt_labels_.numel() > 0:
+                keep_gt = torch.ones(
+                    gt_labels_.shape[0],
+                    dtype=torch.bool,
+                    device=gt_labels_.device)
+                for ign_l in self.ignored_labels:
+                    keep_gt &= gt_labels_ != ign_l
+                if not bool(keep_gt.all()):
+                    gt_bboxes_ = gt_bboxes_[keep_gt.cpu()]
+                    gt_labels_ = gt_labels_[keep_gt]
+                    if sw_ is not None:
+                        sw_ = sw_[keep_gt]
+            if gt_labels_.numel() == 0:
+                box_prob.append(
+                    cls_prob_.new_zeros(anchors_.size(0), self.num_classes))
+                continue
 
             gt_bboxes_ = gt_bboxes_.tensor.to(anchors_.device)
+            sample_is_pseudo = False
+            if is_pseudo is not None and batch_i < len(is_pseudo):
+                v_p = is_pseudo[batch_i]
+                sample_is_pseudo = bool(v_p.item() if torch.is_tensor(v_p) else v_p)
 
             with torch.no_grad():
                 # box_localization: a_{j}^{loc}, shape: [j, 4]
@@ -219,6 +273,22 @@ class FreeAnchor3DHead(Anchor3DHead):
             if code_weight:
                 bbox_weights = bbox_weights * bbox_weights.new_tensor(
                     code_weight)
+            # Mask out invalid velocity targets (encoded as NaN) so boxes
+            # without valid ground-truth velocity contribute zero gradient.
+            vel_finite_box = None
+            if matched_object_targets.shape[-1] >= 9:
+                vel_finite = torch.isfinite(matched_object_targets[..., 7:9])
+                vel_finite_box = vel_finite.all(dim=-1)  # [num_gt, topk]
+                if not bool(vel_finite.all()):
+                    bbox_weights = bbox_weights.clone()
+                    bbox_weights[..., 7:9] = bbox_weights[..., 7:9] * vel_finite.to(
+                        bbox_weights.dtype)
+                    matched_object_targets = matched_object_targets.clone()
+                    matched_object_targets[..., 7:9] = torch.where(
+                        vel_finite,
+                        matched_object_targets[..., 7:9],
+                        torch.zeros_like(matched_object_targets[..., 7:9]),
+                    )
             loss_bbox = self.loss_bbox(
                 pos_preds,
                 matched_object_targets,
@@ -229,18 +299,91 @@ class FreeAnchor3DHead(Anchor3DHead):
                 loss_bbox += loss_dir
             matched_box_prob = torch.exp(-loss_bbox)
 
+            # Decoupled bag-weighted velocity regression loss: uses detached
+            # FreeAnchor bag weights so large initial velocity residuals never
+            # corrupt positive anchor bag matching or 3D localization.
+            if self.vel_loss_weight > 0 and matched_object_targets.shape[-1] >= 9:
+                gt_vel_ok = vel_finite_box[:, 0]
+                if bool(gt_vel_ok.any()):
+                    matched_prob_det = (matched_cls_prob * matched_box_prob).detach()
+                    bag_w = 1.0 / torch.clamp(1.0 - matched_prob_det, 1e-12, None)
+                    bag_w = bag_w / bag_w.sum(dim=1, keepdim=True)
+                    vel_err = F.smooth_l1_loss(
+                        pos_preds[..., 7:9],
+                        matched_object_targets[..., 7:9],
+                        beta=self.vel_loss_beta,
+                        reduction='none',
+                    ).sum(dim=-1)  # [num_gt, topk]
+                    box_vel_loss = (bag_w * vel_err).sum(dim=1)  # [num_gt]
+                    v_scale = self.pseudo_vel_weight if sample_is_pseudo else 1.0
+                    vel_losses.append(box_vel_loss[gt_vel_ok] * v_scale)
+                    num_vel_valid += int(gt_vel_ok.sum().item())
+
             # positive_losses: {-log( Mean-max(P_{ij}^{cls} * P_{ij}^{loc}) )}
             num_pos += len(gt_bboxes_)
-            positive_losses.append(self.positive_bag_loss(matched_cls_prob, matched_box_prob))
+            pos_l = self.positive_bag_loss(matched_cls_prob, matched_box_prob)
+            if sw_ is not None:
+                pos_l = pos_l * sw_
+            positive_losses.append(pos_l)
 
-        positive_loss = torch.cat(positive_losses).sum() / max(1, num_pos)
+        if positive_losses:
+            positive_loss = torch.cat(positive_losses).sum() / max(1, num_pos)
+        else:
+            positive_loss = cls_scores.sum() * 0
 
         # box_prob: P{a_{j} \in A_{+}}
         box_prob = torch.stack(box_prob, dim=0)
 
         # negative_loss:
         # \sum_{j}{ FL((1 - P{a_{j} \in A_{+}}) * (1 - P_{j}^{bg})) } / n||B||
-        negative_loss = self.negative_bag_loss(cls_prob, box_prob).sum() / max(
+        negative_bag = self.negative_bag_loss(cls_prob, box_prob)
+
+        # Step 4 Ignore-Mask on negative_bag:
+        # (a) Gray-zone uncertain pseudo detections (gt_bboxes_ignore) -> never punish as BG
+        # (b) Far-range pseudo blind zone (x >= pseudo_ignore_x_min) -> never punish as BG
+        if gt_bboxes_ignore is not None or self.pseudo_ignore_x_min is not None:
+            neg_valid_mask = negative_bag.new_ones(
+                negative_bag.shape[0], negative_bag.shape[1], 1)
+            for batch_i in range(negative_bag.shape[0]):
+                anc_xy = anchors[batch_i][:, :2]  # [num_anchors, 2]
+                if (gt_bboxes_ignore is not None
+                        and batch_i < len(gt_bboxes_ignore)
+                        and gt_bboxes_ignore[batch_i] is not None):
+                    ign_b = gt_bboxes_ignore[batch_i]
+                    if hasattr(ign_b, 'tensor'):
+                        ign_b = ign_b.tensor
+                    ign_b = ign_b.to(device=anc_xy.device, dtype=anc_xy.dtype)
+                    if ign_b.ndim == 2 and ign_b.shape[0] > 0:
+                        ign_xy = ign_b[:, :2]  # [M, 2]
+                        # Per-box radius: max(ignore_radius_m, 0.5 * diag(l, w))
+                        if ign_b.shape[1] >= 5:
+                            ign_rad = torch.clamp(
+                                0.5 * torch.hypot(ign_b[:, 3], ign_b[:, 4]),
+                                min=self.ignore_radius_m,
+                            )
+                        else:
+                            ign_rad = ign_xy.new_full(
+                                (ign_xy.shape[0],), self.ignore_radius_m)
+                        # Chunked distance check to stay memory-light
+                        hit = torch.zeros(
+                            anc_xy.shape[0], dtype=torch.bool, device=anc_xy.device)
+                        for s_i in range(0, ign_xy.shape[0], 64):
+                            dmat = torch.cdist(
+                                anc_xy, ign_xy[s_i:s_i + 64], p=2)
+                            hit |= (dmat <= ign_rad[s_i:s_i + 64][None, :]).any(dim=1)
+                        neg_valid_mask[batch_i, hit, 0] = 0.0
+                if self.pseudo_ignore_x_min is not None and is_pseudo is not None and batch_i < len(is_pseudo):
+                    v_p = is_pseudo[batch_i]
+                    if bool(v_p.item() if torch.is_tensor(v_p) else v_p):
+                        far_hit = anc_xy[:, 0] >= self.pseudo_ignore_x_min
+                        neg_valid_mask[batch_i, far_hit, 0] = 0.0
+            negative_bag = negative_bag * neg_valid_mask
+
+        if self.ignored_labels:
+            cls_mask = negative_bag.new_ones(negative_bag.shape[-1])
+            cls_mask[self.ignored_labels] = 0
+            negative_bag = negative_bag * cls_mask
+        negative_loss = negative_bag.sum() / max(
             1, num_pos * self.pre_anchor_topk)
 
         # print(f'rank {get_dist_info()[0]} pos: {positive_loss}, neg: {negative_loss}')
@@ -248,6 +391,12 @@ class FreeAnchor3DHead(Anchor3DHead):
             'positive_bag_loss': positive_loss * self.pos_loss_weight,
             'negative_bag_loss': negative_loss * self.neg_loss_weight
         }
+        if self.vel_loss_weight > 0:
+            if vel_losses:
+                vel_loss = torch.cat(vel_losses).sum() / max(1, num_vel_valid)
+            else:
+                vel_loss = bbox_preds.sum() * 0.0
+            losses['vel_loss'] = vel_loss * self.vel_loss_weight
         return losses
 
     def positive_bag_loss(self, matched_cls_prob, matched_box_prob):
@@ -300,3 +449,21 @@ class FreeAnchor3DHead(Anchor3DHead):
             prob, torch.zeros_like(prob), reduction='none')
 
         return (1 - self.alpha) * negative_bag_loss
+
+    def _drop_ignored_gt(self, gt_bboxes, gt_labels):
+        """Drop GT boxes whose class is in ``ignored_labels``.
+
+        The class stays in the head (same ``num_classes`` and label ids).
+        Those boxes are not positives, and the matching cls channel is
+        masked out of the negative bag so it is not trained as background.
+        """
+        if not self.ignored_labels or gt_labels.numel() == 0:
+            return gt_bboxes, gt_labels
+        keep = torch.ones(
+            gt_labels.shape[0], dtype=torch.bool, device=gt_labels.device)
+        for label in self.ignored_labels:
+            keep &= gt_labels != label
+        if bool(keep.all()):
+            return gt_bboxes, gt_labels
+        # Boxes stay on CPU until later; labels may already be on GPU.
+        return gt_bboxes[keep.to(gt_bboxes.tensor.device)], gt_labels[keep]

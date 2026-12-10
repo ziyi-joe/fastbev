@@ -55,11 +55,18 @@ class NuScenesMultiViewDataset(MultiViewMixin, NuScenesDataset):
             gt_bboxes_3d = gt_bboxes_3d[mask]
             # gt_names = data_info['ann_info']['gt_names'][mask]
             gt_labels_3d = gt_labels_3d[mask]
-            new_info['ann_info'] = dict(
+            ann_out = dict(
                 gt_bboxes_3d=gt_bboxes_3d,
                 # gt_names=gt_names,
-                gt_labels_3d=gt_labels_3d
+                gt_labels_3d=gt_labels_3d,
             )
+            if 'gt_score_weights' in data_info['ann_info']:
+                ann_out['gt_score_weights'] = data_info['ann_info']['gt_score_weights'][mask]
+            if 'gt_bboxes_ignore_3d' in data_info['ann_info']:
+                ann_out['gt_bboxes_ignore_3d'] = data_info['ann_info']['gt_bboxes_ignore_3d']
+            if 'is_pseudo' in data_info['ann_info']:
+                ann_out['is_pseudo'] = data_info['ann_info']['is_pseudo']
+            new_info['ann_info'] = ann_out
         return new_info
 
     def evaluate(self, results, *args, **kwargs):

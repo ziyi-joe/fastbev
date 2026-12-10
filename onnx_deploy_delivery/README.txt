@@ -4,10 +4,10 @@ FastBEV ONNX 推理交付包（704x256，双目前视）
   onnx/0515_2d_model.onnx          一阶段 2D
   onnx/0515_3d_model.onnx          二阶段 3D
   model/epoch_30.pth               对应 PyTorch 权重（解码结构用，前向走 ONNX）
-  calib/0908config.npu.704x256.json
-      板端直接用的内外参。内参已从 1920x1088 缩到 704x256，ego2cam 未改。
-  calib/cam2m_in.json  cam2m_ex.json    广角，原始 1920x1088 标定
-  calib/cam8m_in.json  cam8m_ex.json    长焦，原始 1920x1088 标定
+  calib/1202config.npu.704x256.json
+      板端直接用的内外参（基于 1201 新标定 + 共同 Yaw 刚体校准，修正广角远端 z 轴上浮）。内参已从 1920x1088 缩到 704x256，ego2cam 未改。
+  calib/cam2m_in.json  cam2m_ex.json    广角，原始 1920x1088 标定（已更新为 1202 版；旧 0908 备份在 calib/backup_0908/）
+  calib/cam8m_in.json  cam8m_ex.json    长焦，原始 1920x1088 标定（已更新为 1202 版）
   configs/                         模型结构配置
   tools/onnx_infer_deploy.py       推理脚本
   tools/infer_config_dianchuang.yaml   DT=0.033s，给 30fps 原图

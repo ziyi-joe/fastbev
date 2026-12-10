@@ -51,6 +51,7 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                  kernel_size=3,
                  norm_cfg=dict(type='SyncBN', requires_grad=True),
                  is_transpose=False,
+                 act_clip=None,
                  feat_channels=256,
                  use_direction_classifier=True,
                  anchor_generator=dict(
@@ -107,6 +108,7 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         self.fp16_enabled = False
 
         self.num_convs = num_convs
+        self.act_clip = None if act_clip is None else float(act_clip)
         self.is_transpose = is_transpose
         self.kernel_size = kernel_size
         self.norm_cfg = norm_cfg
@@ -147,6 +149,9 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
             conv_padding = (self.kernel_size // 2)
             convs = []
             for i in range(self.num_convs):
+                # Last ReLU becomes clamp(-act_clip, act_clip) in forward.
+                use_relu = not (self.act_clip is not None
+                                and i == self.num_convs - 1)
                 convs.append(
                     ConvModule(
                         self.feat_channels,
@@ -156,7 +161,8 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                         dilation=1,
                         conv_cfg=dict(type='Conv2d'),
                         norm_cfg=self.norm_cfg,
-                        act_cfg=dict(type='ReLU', inplace=True)))
+                        act_cfg=dict(type='ReLU', inplace=True)
+                        if use_relu else None))
             self.convs = nn.Sequential(*convs)
         
         self.cls_out_channels = self.num_anchors * self.num_classes
@@ -178,6 +184,8 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                 regression and direction classification predictions.
         """
         x = self.convs(x)
+        if self.act_clip is not None:
+            x = x.clamp(-self.act_clip, self.act_clip)
         if self.is_transpose:
             # Anchor3DHead axis order is (y, x).
             x = x.transpose(-1, -2)

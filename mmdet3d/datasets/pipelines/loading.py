@@ -924,6 +924,12 @@ class LoadAnnotations3D(LoadAnnotations):
         """
         results['gt_bboxes_3d'] = results['ann_info']['gt_bboxes_3d']
         results['bbox3d_fields'].append('gt_bboxes_3d')
+        if 'gt_score_weights' in results['ann_info']:
+            results['gt_score_weights'] = results['ann_info']['gt_score_weights']
+        if 'gt_bboxes_ignore_3d' in results['ann_info']:
+            results['gt_bboxes_ignore_3d'] = results['ann_info']['gt_bboxes_ignore_3d']
+        if 'is_pseudo' in results['ann_info']:
+            results['is_pseudo'] = results['ann_info']['is_pseudo']
         return results
 
     def _load_bboxes_depth(self, results):

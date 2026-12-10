@@ -1,0 +1,17 @@
+# PTQ init for 1020_2d_model.onnx. Images are already normalized.
+model_path: /data_nas/ziyi/onnx/1020_2d_model.onnx
+model_name: fastbev_1020_2d
+net_batch_size: 2   #fyao修改参数
+device_engine: A1000B0
+Quant:
+  inputs:
+  - name: img
+    data_reader_method: npy_folder_data_reader
+    input_data_set_path: /data_nas/fyao/dump_data/qat_1020_bst/2d/img
+    non_image_input: True
+  size_limit: 800
+  accuracy_level: 1
+
+#以下为fyao增加参数
+manual_calib_dict:
+  feat_2d: fixed_-2_2

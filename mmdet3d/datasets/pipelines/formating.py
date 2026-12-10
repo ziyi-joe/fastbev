@@ -210,10 +210,13 @@ class DefaultFormatBundle3D(DefaultFormatBundle):
             assert isinstance(results['points'], BasePoints)
             results['points'] = DC(results['points'].tensor)
 
-        for key in ['voxels', 'coors', 'voxel_centers', 'num_points']:
+        for key in ['voxels', 'coors', 'voxel_centers', 'num_points',
+                    'gt_score_weights', 'gt_bboxes_ignore_3d']:
             if key not in results:
                 continue
             results[key] = DC(to_tensor(results[key]), stack=False)
+        if 'is_pseudo' in results:
+            results['is_pseudo'] = int(bool(results['is_pseudo']))
 
         if self.with_gt:
             # Clean GT bboxes in the final

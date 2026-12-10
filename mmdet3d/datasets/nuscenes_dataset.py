@@ -220,9 +220,19 @@ class NuScenesDataset(Custom3DDataset):
                  max_interval=3,
                  min_interval=0,
                  fix_direction=False,
-                 verbose=False):
+                 verbose=False,
+                 velocity_sidecars=None,
+                 mask_invalid_velocity=False,
+                 ignore_velocity_versions=None):
         self.load_interval = load_interval
         self.use_valid_flag = use_valid_flag
+        self.velocity_sidecars = velocity_sidecars
+        self.mask_invalid_velocity = mask_invalid_velocity
+        self.ignore_velocity_versions = set(ignore_velocity_versions or [])
+        self._vel_sidecar = {}
+        self._vel_sidecar_frame = {}
+        if velocity_sidecars:
+            self._load_velocity_sidecars(velocity_sidecars)
         super().__init__(
             data_root=data_root,
             ann_file=ann_file,
@@ -273,6 +283,25 @@ class NuScenesDataset(Custom3DDataset):
             "qirui": 3,
             "nv": 4,
         }
+
+    def _load_velocity_sidecars(self, sidecars):
+        import pickle
+        if isinstance(sidecars, str):
+            sidecars = [sidecars]
+        for path in sidecars:
+            with open(path, 'rb') as f:
+                data = pickle.load(f)
+            if isinstance(data, dict) and 'velocities' in data and isinstance(data['velocities'], dict):
+                frame = (data.get('metadata') or {}).get('frame', 'ego')
+                vels = data['velocities']
+            else:
+                # Legacy Sparse4D sidecar format: {token: (N, 2)} in lidar frame
+                frame = 'lidar'
+                vels = data
+            for tok, arr in vels.items():
+                k = str(tok)
+                self._vel_sidecar[k] = arr
+                self._vel_sidecar_frame[k] = frame
 
     def _adj_timestamp(self, item):
         if isinstance(item, int):
@@ -685,19 +714,64 @@ class NuScenesDataset(Custom3DDataset):
                 gt_labels_3d.append(-1)
         gt_labels_3d = np.array(gt_labels_3d)
 
-        if version == 'qirui' or version == "nv":
-            gt_velocity = np.zeros([gt_bboxes_3d.shape[0], 2])
+        if (version in self.ignore_velocity_versions
+                and not info.get('allow_velocity_supervision', False)):
+            n_box = gt_bboxes_3d.shape[0]
+            fill_val = np.nan if self.mask_invalid_velocity else 0.0
+            if gt_bboxes_3d.shape[-1] == 7:
+                gt_velocity = np.full([n_box, 2], fill_val, dtype=np.float32)
+                gt_bboxes_3d = np.concatenate([gt_bboxes_3d, gt_velocity], axis=-1)
+            elif n_box > 0 and gt_bboxes_3d.shape[-1] >= 9:
+                gt_bboxes_3d[:, 7:9] = fill_val
+        elif version == 'qirui' or version == "nv":
+            n_box = gt_bboxes_3d.shape[0]
+            tok = str(info.get('token', ''))
+            vel_loaded = None
+            if n_box > 0 and self._vel_sidecar and tok in self._vel_sidecar:
+                raw_vel = np.asarray(self._vel_sidecar[tok], dtype=np.float32)
+                if raw_vel.ndim == 2 and raw_vel.shape[0] == n_box and raw_vel.shape[1] >= 2:
+                    vel_loaded = raw_vel[:, :2].copy()
+                    if self._vel_sidecar_frame.get(tok, 'ego') == 'lidar':
+                        finite = np.all(np.isfinite(vel_loaded), axis=1)
+                        if finite.any():
+                            v3 = np.zeros((int(finite.sum()), 3), dtype=np.float64)
+                            v3[:, :2] = vel_loaded[finite]
+                            vel_loaded[finite] = (v3 @ lidar2ego[:3, :3].T)[:, :2].astype(np.float32)
+            if vel_loaded is not None:
+                gt_velocity = vel_loaded
+                if not self.mask_invalid_velocity:
+                    nan_mask = ~np.all(np.isfinite(gt_velocity), axis=1)
+                    gt_velocity[nan_mask] = [0.0, 0.0]
+            else:
+                fill_val = np.nan if self.mask_invalid_velocity else 0.0
+                gt_velocity = np.full([n_box, 2], fill_val, dtype=np.float32)
             gt_bboxes_3d = np.concatenate([gt_bboxes_3d, gt_velocity], axis=-1)
         elif version == "nusc":
             gt_velocity = info['gt_velocity']
             nan_mask = np.isnan(gt_velocity[:, 0])
             gt_velocity[nan_mask] = [0.0, 0.0]
             gt_bboxes_3d = np.concatenate([gt_bboxes_3d, gt_velocity], axis=-1)
-        elif gt_bboxes_3d.shape[-1] == 7:
-            # beijing / dianchuang: already ego-frame 7-d; pad vx,vy so mixed
-            # qirui+dianchuang batches share box_dim=9.
-            gt_velocity = np.zeros([gt_bboxes_3d.shape[0], 2], dtype=gt_bboxes_3d.dtype)
-            gt_bboxes_3d = np.concatenate([gt_bboxes_3d, gt_velocity], axis=-1)
+        else:
+            # beijing / dianchuang: already ego-frame 7-d or 9-d.
+            n_box = gt_bboxes_3d.shape[0]
+            if gt_bboxes_3d.shape[-1] == 7:
+                raw_vel = info.get('gt_velocity', None)
+                if raw_vel is not None and len(raw_vel) == n_box and n_box > 0:
+                    gt_velocity = np.asarray(raw_vel, dtype=np.float32).reshape(n_box, 2).copy()
+                else:
+                    fill_val = np.nan if self.mask_invalid_velocity else 0.0
+                    gt_velocity = np.full([n_box, 2], fill_val, dtype=np.float32)
+                gt_bboxes_3d = np.concatenate([gt_bboxes_3d, gt_velocity], axis=-1)
+            if n_box > 0 and gt_bboxes_3d.shape[-1] >= 9:
+                vel_valid = info.get('gt_velocity_valid', None)
+                if self.mask_invalid_velocity:
+                    if vel_valid is not None and len(vel_valid) == n_box:
+                        invalid = ~np.asarray(vel_valid, dtype=bool)
+                        gt_bboxes_3d[invalid, 7:9] = np.nan
+                else:
+                    nan_mask = ~np.all(np.isfinite(gt_bboxes_3d[:, 7:9]), axis=1)
+                    if nan_mask.any():
+                        gt_bboxes_3d[nan_mask, 7:9] = 0.0
 
         # the nuscenes box center is [0.5, 0.5, 0.5], we change it to be
         # the same as KITTI (0.5, 0.5, 0)
@@ -706,10 +780,34 @@ class NuScenesDataset(Custom3DDataset):
             box_dim=gt_bboxes_3d.shape[-1],
             origin=(0.5, 0.5, 0.5)).convert_to(self.box_mode_3d)
 
+        # Optional Step 4 pseudo-GT metadata: score weights & gray-zone ignore boxes
+        n_gt = len(gt_labels_3d)
+        raw_sw = info.get('gt_score_weights', None)
+        if raw_sw is not None and len(raw_sw) == n_gt:
+            gt_score_weights = np.asarray(raw_sw, dtype=np.float32).copy()
+        else:
+            gt_score_weights = np.ones((n_gt,), dtype=np.float32)
+
+        raw_ign = info.get('gt_bboxes_ignore', None)
+        if raw_ign is not None and len(raw_ign) > 0:
+            gt_ign = np.array(raw_ign, dtype=np.float32, copy=True)
+            if gt_ign.ndim == 2 and gt_ign.shape[1] >= 7:
+                gt_ign = gt_ign[:, :7]
+                gt_ign[:, 6] = -gt_ign[:, 6]
+                if version in ("nusc", "qirui", "nv"):
+                    gt_ign = transform_boxes_lidar_to_ego(gt_ign, lidar2ego)
+            else:
+                gt_ign = np.zeros((0, 7), dtype=np.float32)
+        else:
+            gt_ign = np.zeros((0, 7), dtype=np.float32)
+
         anns_results = dict(
             gt_bboxes_3d=gt_bboxes_3d,
             gt_labels_3d=gt_labels_3d,
-            gt_names=gt_names_3d
+            gt_names=gt_names_3d,
+            gt_score_weights=gt_score_weights,
+            gt_bboxes_ignore_3d=gt_ign,
+            is_pseudo=bool(info.get('pseudo_gt', False)),
         )
         return anns_results
 

@@ -25,7 +25,9 @@ from mmdet3d.models import build_model
 from mmdet.apis import  set_random_seed
 from mmdet.datasets import replace_ImageToTensor
 from IPython import embed
-from draw_det_utils import det_post_process
+from draw_det_utils import (CLASS_NAMES, collect_obstacle_vis, color_map,
+                            det_post_process, draw_overlay_text)
+from draw_pred_dist import MultiObjectKalman, _unpack_result, _write_boxes
 import ipdb
 from tqdm import tqdm
 import cv2
@@ -155,13 +157,23 @@ def parse_args():
                              'plus image1 / cur_vel / yawrate)')
     parser.add_argument('--calib-json',
                         default=os.path.expanduser(
-                            '~/ziyi/dianchuang_data/calib/0908config.npu.json'),
+                            '~/ziyi/dianchuang_data/calib/1202config.npu.json'),
                         help='npu calib json with camera0/camera1 '
                              'intrinsic (704x256) and ego2cam')
     parser.add_argument('--start-frame', type=int, default=0,
                         help='first frame index (default 0)')
     parser.add_argument('--num-frames', type=int, default=-1,
                         help='number of frames (-1 = all)')
+    parser.add_argument(
+        '--no-kalman',
+        action='store_true',
+        help='keep raw detections; default smooths boxes before AEB and vis')
+    parser.add_argument(
+        '--kf-max-age',
+        type=int,
+        default=None,
+        help='drop a track after this many missed frames '
+             '(default: det_3d.track_len)')
 
     args = parser.parse_args()
     if 'LOCAL_RANK' not in os.environ:
@@ -242,6 +254,41 @@ def backproject_inplace(features, points, projection):
     return volume
 
 
+def ego_step_transform(v, w, delta_t):
+    """Map a point in the next ego frame into the current ego frame.
+
+    Straight line when yaw rate is ~0, otherwise a constant-speed arc.
+    """
+    v = float(np.asarray(v).reshape(-1)[0])
+    w = float(np.asarray(w).reshape(-1)[0])
+    theta = w * delta_t
+    if abs(w) < 1e-5:
+        dx = v * delta_t
+        dy = 0.0
+    else:
+        dx = (v / w) * np.sin(theta)
+        dy = (v / w) * (1.0 - np.cos(theta))
+    transform = np.eye(4, dtype=np.float64)
+    transform[0, 0] = np.cos(theta)
+    transform[0, 1] = -np.sin(theta)
+    transform[1, 0] = np.sin(theta)
+    transform[1, 1] = np.cos(theta)
+    transform[0, 3] = dx
+    transform[1, 3] = dy
+    return transform
+
+
+class EgoGlobalPose(object):
+    """Dead-reckon ego2global from cur_vel and yawrate."""
+
+    def __init__(self):
+        self.ego2global = np.eye(4, dtype=np.float64)
+
+    def advance(self, vel, yawrate, dt):
+        # step maps next-ego points into the current ego frame.
+        self.ego2global = self.ego2global @ ego_step_transform(vel, yawrate, dt)
+
+
 def get_ego_transforms(ego_vels, ego_yawrates, dt=0.5):
     """
     计算历史帧到当前帧的变换矩阵
@@ -250,29 +297,9 @@ def get_ego_transforms(ego_vels, ego_yawrates, dt=0.5):
     :param dt: 帧间时间间隔 (秒)
     :return: 4个 4x4 矩阵的列表 [T_{t-3->t}, T_{t-2->t}, T_{t-1->t}]
     """
-    
-    # 确保我们只取最近的几帧数据进行增量计算
-    # 计算 T_{i -> i+1} 的局部变换
+
     def get_local_transform(v, w, delta_t):
-        v = float(np.asarray(v).reshape(-1)[0])
-        w = float(np.asarray(w).reshape(-1)[0])
-        theta = w * delta_t
-        if abs(w) < 1e-5: # 直线行驶补偿
-            dx = v * delta_t
-            dy = 0
-        else:
-            # 圆弧运动模型
-            dx = (v / w) * np.sin(theta)
-            dy = (v / w) * (1 - np.cos(theta))
-            
-        T = np.eye(4)
-        T[0, 0] = np.cos(theta)
-        T[0, 1] = -np.sin(theta)
-        T[1, 0] = np.sin(theta)
-        T[1, 1] = np.cos(theta)
-        T[0, 3] = dx
-        T[1, 3] = dy
-        return T
+        return ego_step_transform(v, w, delta_t)
 
     # 存储相邻帧之间的变换: T_{t-3->t-2}, T_{t-2->t-1}, T_{t-1->t}
     adj_transforms = []
@@ -567,6 +594,114 @@ def sigmoid(x):
     return 1 / (1 + np.exp(-x))
 
 
+def render_bev_panel(bev_map, boxes_3d, labels_3d, voxel_size, pc_range,
+                     scale=4, cam_output=None):
+    """Top-down BEV. +x is up, +y (left) is image left.
+
+    Obstacle speed is the tracked absolute speed in the ego frame, same
+    numbers as the front-view overlay.
+    """
+    bev_map = np.asarray(bev_map)
+    if bev_map.ndim == 4:
+        bev_map = bev_map[0]
+    _, nx, ny = bev_map.shape
+    dx, dy = float(voxel_size[0]), float(voxel_size[1])
+    x_min, y_min = float(pc_range[0]), float(pc_range[1])
+    canvas = np.zeros((nx, ny, 3), dtype=np.uint8)
+    if bev_map.shape[0] > 0:
+        canvas[bev_map[0] > 0.45] = (0, 0, 255)    # dashed
+    if bev_map.shape[0] > 2:
+        canvas[bev_map[2] > 0.40] = (0, 255, 0)    # solid
+    if bev_map.shape[0] > 1:
+        canvas[bev_map[1] > 0.50] = (255, 0, 0)    # crossing
+    canvas = cv2.resize(
+        canvas, (ny * scale, nx * scale), interpolation=cv2.INTER_NEAREST)
+
+    def ego_to_px(x, y):
+        col = (float(y) - y_min) / dy
+        row = (float(x) - x_min) / dx
+        px = (ny - 1 - col) * scale + scale * 0.5
+        py = (nx - 1 - row) * scale + scale * 0.5
+        return int(round(px)), int(round(py))
+
+    box_thickness = max(2, scale // 2)
+    ego_l, ego_w = 3.0, 1.8
+    ego_pts = np.array([
+        [ego_l / 2, ego_w / 2],
+        [ego_l / 2, -ego_w / 2],
+        [-ego_l / 2, -ego_w / 2],
+        [-ego_l / 2, ego_w / 2],
+    ], dtype=np.float64)
+    ego_poly = np.array([ego_to_px(p[0], p[1]) for p in ego_pts], dtype=np.int32)
+    cv2.polylines(canvas, [ego_poly], True, (255, 255, 255), box_thickness,
+                  cv2.LINE_AA)
+
+    n_box = 0 if boxes_3d is None else len(boxes_3d)
+    _, velocities, _ = collect_obstacle_vis(boxes_3d, cam_output)
+    if n_box > 0:
+        corners = boxes_3d.corners
+        if hasattr(corners, 'detach'):
+            corners = corners.detach().cpu().numpy()
+        labels = labels_3d.detach().cpu().numpy() if hasattr(
+            labels_3d, 'detach') else np.asarray(labels_3d)
+        centers = boxes_3d.tensor.detach().cpu().numpy()[:, :2]
+        for mot_id in range(n_box):
+            bev_c = corners[mot_id, ::2, :2]
+            pts = np.array(
+                [ego_to_px(bev_c[k, 0], bev_c[k, 1]) for k in (0, 1, 3, 2)],
+                dtype=np.int32)
+            label_id = int(labels[mot_id])
+            color = color_map.get(label_id, (0, 255, 255))
+            cv2.polylines(
+                canvas, [pts], True, color, box_thickness, cv2.LINE_AA)
+            if mot_id >= len(velocities) or velocities[mot_id] is None:
+                continue
+            vx, vy, speed = velocities[mot_id]
+            cx, cy = float(centers[mot_id, 0]), float(centers[mot_id, 1])
+            if speed > 0.5:
+                arrow_m = min(8.0, max(2.5, speed * 0.4))
+                p0 = ego_to_px(cx, cy)
+                p1 = ego_to_px(cx + vx / speed * arrow_m,
+                               cy + vy / speed * arrow_m)
+                cv2.arrowedLine(
+                    canvas, p0, p1, color, box_thickness, cv2.LINE_AA,
+                    tipLength=0.25)
+            draw_overlay_text(
+                canvas, f'{speed:.1f}m/s',
+                (int(pts[:, 0].mean()), int(pts[:, 1].min()) - 4),
+                color=(0, 255, 255), font_scale=0.12 * scale, thickness=1)
+
+    legend_scale = 0.32 * max(scale / 2.0, 1.0)
+    y = int(16 * max(scale / 2.0, 1.0))
+    step = int(16 * max(scale / 2.0, 1.0))
+    sw = int(10 * max(scale / 2.0, 1.0))
+    for k, name in enumerate(CLASS_NAMES):
+        cv2.rectangle(canvas, (6, y - sw), (6 + sw, y), color_map[k], -1)
+        cv2.putText(
+            canvas, name, (10 + sw, y), cv2.FONT_HERSHEY_SIMPLEX, legend_scale,
+            (255, 255, 255), 1, cv2.LINE_AA)
+        y += step
+    cv2.putText(
+        canvas, 'BEV', (6, canvas.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX,
+        legend_scale, (255, 255, 255), 1, cv2.LINE_AA)
+    return canvas
+
+
+def stack_front_and_bev(front_bgr, bev_bgr, front_scale=2.0):
+    """BEV on the left. Front view stays near 2x so the taller BEV reads larger."""
+    bev_h = bev_bgr.shape[0]
+    front_h = min(bev_h, int(round(front_bgr.shape[0] * front_scale)))
+    front_w = int(round(front_bgr.shape[1] * front_h / front_bgr.shape[0]))
+    front = cv2.resize(front_bgr, (front_w, front_h), interpolation=cv2.INTER_LINEAR)
+    if front_h < bev_h:
+        padded = np.zeros((bev_h, front_w, 3), dtype=np.uint8)
+        top = (bev_h - front_h) // 2
+        padded[top:top + front_h] = front
+        front = padded
+    gap = np.zeros((bev_h, 4, 3), dtype=np.uint8)
+    return np.concatenate([bev_bgr, gap, front], axis=1)
+
+
 # Raw dianchuang AEBS dump and 0908config.npu.json intrinsics are both 704x256.
 # ego2cam is in meters and is used as stored.
 IMG_W, IMG_H = 704, 256
@@ -760,7 +895,7 @@ def main():
 
     voxel_size_2d = g_cfg['voxel_size']          # [dx, dy]
     pc_range = g_cfg['pc_range']                  # [x_min, y_min]
-    DT = g_cfg['DT']
+    DT = 0.1  # 10 Hz frame interval
     track_len = det_cfg['track_len']
     det_thresh = det_cfg['det_thresh']
     max_connect_dist = det_cfg['max_connect_dist']
@@ -783,6 +918,15 @@ def main():
 
     onnx_2d = ort.InferenceSession(args.onnx_2d)
     onnx_3d = ort.InferenceSession(args.onnx_3d)
+
+    use_kalman = not args.no_kalman
+    kf_max_age = track_len if args.kf_max_age is None else args.kf_max_age
+    tracker = MultiObjectKalman(
+        max_age=kf_max_age, default_dt=DT) if use_kalman else None
+    ego_pose = EgoGlobalPose() if use_kalman else None
+    if use_kalman:
+        print(f'Kalman filter on: global-frame CV tracker '
+              f'(max_age={kf_max_age}, dt={DT}s)')
 
     bbox_infos = deque([{}, {}, {}])
     ego_vels = deque([])
@@ -867,6 +1011,12 @@ def main():
             bbox3d2result(bboxes, scores, labels)
             for bboxes, scores, labels in bbox_list
         ]
+        if use_kalman:
+            boxes, labels, scores = _unpack_result(bbox_results)
+            smoothed = tracker.step(
+                boxes, labels, scores, ego_pose.ego2global, None)
+            _write_boxes(bbox_results, smoothed)
+            ego_pose.advance(ego_cur_vel, frame['yawrate'], DT)
         front_img = frame['img0'].copy()
 
         bbox_infos.append(bbox_results[0])
@@ -948,20 +1098,24 @@ def main():
                 p1 = points_img[1].astype(np.int64)
                 ret, p0c, p1c = cv2.clipLine((0, 0, w, h), tuple(p0), tuple(p1))
                 if ret:
-                    cv2.line(front_img, p0c, p1c, color=bev_clr[vector['category']], thickness=5)
+                    cv2.line(front_img, p0c, p1c, color=bev_clr[vector['category']], thickness=1)
             else:
                 for point in points_img:
                     pt = point.astype(np.int64)
                     if 0 <= pt[0] < w and 0 <= pt[1] < h:
-                        cv2.circle(front_img, tuple(pt), radius=5, color=bev_clr[vector['category']], thickness=-1)
+                        cv2.circle(front_img, tuple(pt), radius=2, color=bev_clr[vector['category']], thickness=-1)
         cam_output['is_lane_crossing'] = is_ego_crossing_lane(lane_vectors)
 
         if len(bbox_results[0]['boxes_3d'].tensor) > 0:
             show_imgs = det_post_process(
                 bbox_results[0], front_img, vis_ego2cam, real_intr, None,
-                ego_cur_vel, cam_output)[0]
+                ego_cur_vel, cam_output, box_thickness=1)[0]
         else:
             show_imgs = front_img
+        bev_panel = render_bev_panel(
+            bev_map, bbox_results[0]['boxes_3d'], bbox_results[0]['labels_3d'],
+            voxel_size_2d, pc_range, scale=4, cam_output=cam_output)
+        show_imgs = stack_front_and_bev(show_imgs, bev_panel)
         cv2.imwrite(f"{save_path}/{i}.jpg", show_imgs)
         print(f"img save to {save_path}/{i}.jpg")
 

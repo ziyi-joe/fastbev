@@ -1,74 +1,107 @@
 {
-    "_note": "由 extrinsic_from_points.py 用 versionsv2/标定参数.xlsx 的已知点 PnP 求解",
+    "_note": "Based on /data_nas/wangqian/tmp 1201 PnP calibration with rigid Z-axis common yaw correction (-0.8525 deg) around stereo midpoint; preserves exact 1201 pitch, roll, and 53.6mm stereo baseline.",
     "camera": "cam_2mp",
     "rotation_matrix": [
         [
-            0.009351601252216235,
-            -0.9988779953376272,
-            0.046425186960345366
+            0.00883176336290076,
+            -0.9993290394534349,
+            0.0355453352913917
         ],
         [
-            -0.07238059150092652,
-            -0.04698160589673339,
-            -0.9962699326394129
+            -0.08265520605841882,
+            -0.03615463684185038,
+            -0.9959221652048289
         ],
         [
-            0.9973332429674626,
-            0.005956436656885111,
-            -0.07273873338433201
+            0.9965390694134088,
+            0.00585774187803101,
+            -0.08291905687324397
         ]
     ],
     "translation_vector": [
-        41.038959281749115,
-        1317.9797733573275,
-        -1809.0488316966537
+        44.388655740617594,
+        1355.8579501913744,
+        -1852.2113751048346
     ],
     "camera_position_in_vehicle": [
-        1899.2369136013747,
-        113.68920444504914,
-        1179.57045801748
+        1957.4776882594153,
+        104.22920064112287,
+        1195.1675554597523
     ],
     "method": "PnP(RANSAC+SQPNP) on pre-measured image points",
     "data_source": "versionsv2/标定参数.xlsx",
-    "num_points_used": 17,
-    "num_inliers": 17,
+    "num_points_used": 96,
+    "num_inliers": 94,
     "flagged_points_included": false,
     "excluded_groups": [
-        2
+        3,
+        5
     ],
     "excluded_group_detail": [
         {
-            "group": 2,
+            "group": 3,
             "rows": [
-                10,
-                11
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34
             ],
-            "image": "factory_cam1_20260904_115523_018",
+            "image": "factory_cam0_20260224_034947_003",
             "vehicle_xy_mm": [
-                5000.0,
-                415.0
+                13000.0,
+                -338.0
             ],
             "reasons": [
-                "C2 整组同向偏移 32.9px (组内散布仅 1.9px), 等效实物 36mm",
-                "C3 组 RMS 34.0px 超阈值 17.6px (各组中位数 4.4px 的 4 倍)"
+                "C1 视差矛盾: 声明 x 与竖杆视差反推不符",
+                "C2 整组同向偏移 58.2px (组内散布仅 3.6px), 等效实物 642mm",
+                "C3 组 RMS 58.3px 超阈值 10.0px (各组中位数 2.5px 的 4 倍)"
             ],
-            "attribution": "本机需修正 (y+35, z+9)mm, 另一台需 (y+25, z+8)mm, 同向且量级相当(投影 26/36mm) -> 判定车体坐标录错, 两台相机都剔除",
-            "suggested_y_mm": 450.26141939071135
+            "attribution": "本机需修正 (y+642, z+3)mm, 另一台需 (y+9, z+1)mm, 另一台未同步偏移(投影 9/642mm) -> 问题局限在 cam_2mp 的这组数据(图像坐标或该组拍摄状态), 只剔本机",
+            "suggested_y_mm": 304.27059371929727
+        },
+        {
+            "group": 5,
+            "rows": [
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50
+            ],
+            "image": "factory_cam1_20260224_035237_005",
+            "vehicle_xy_mm": [
+                12000.0,
+                -62.0
+            ],
+            "reasons": [
+                "C2 整组同向偏移 35.9px (组内散布仅 0.6px), 等效实物 125mm",
+                "C3 组 RMS 36.0px 超阈值 18.5px (各组中位数 4.6px 的 4 倍)"
+            ],
+            "attribution": "本机需修正 (y+124, z+11)mm, 另一台需 (y+128, z+12)mm, 同向且量级相当(投影 129/125mm) -> 判定车体坐标录错, 两台相机都剔除",
+            "suggested_y_mm": 62.06130146264461
         }
     ],
-    "reprojection_rms_px": 2.0588770363350744,
-    "reprojection_max_px": 3.9731433246134706,
-    "optical_axis_pitch_down_deg": 4.171306302924639,
-    "optical_axis_yaw_deg": 0.3421871537580281,
+    "reprojection_rms_px": 2.2206514612188055,
+    "reprojection_max_px": 4.792578070108607,
+    "optical_axis_pitch_down_deg": 4.756373118372645,
+    "optical_axis_yaw_deg": 0.3367856133187943,
     "convention_x_front_y_left_z_up": true,
     "position_std_mm": [
-        21.501208018858115,
-        10.31638822160883,
-        10.26555184355977
+        21.686110906465313,
+        7.151136824402818,
+        5.808313692369576
     ],
     "rotation_std_deg": [
-        0.485633265289333,
-        0.13958362041878936,
-        0.1406415093334812
-    ]
+        0.2628271066515885,
+        0.04377160755581599,
+        0.051160450700850964
+    ],
+    "yaw_correction_applied_deg": -0.8524680039028819
 }

@@ -531,6 +531,16 @@ class ObjectRangeFilter(object):
         gt_bboxes_3d.limit_yaw(offset=0.5, period=2 * np.pi)
         input_dict['gt_bboxes_3d'] = gt_bboxes_3d
         input_dict['gt_labels_3d'] = gt_labels_3d
+        if 'gt_score_weights' in input_dict and input_dict['gt_score_weights'] is not None:
+            input_dict['gt_score_weights'] = input_dict['gt_score_weights'][mask.numpy().astype(np.bool)]
+        if 'gt_bboxes_ignore_3d' in input_dict and input_dict['gt_bboxes_ignore_3d'] is not None:
+            ign = input_dict['gt_bboxes_ignore_3d']
+            if len(ign) > 0:
+                ign_m = (
+                    (ign[:, 0] >= bev_range[0]) & (ign[:, 0] <= bev_range[2]) &
+                    (ign[:, 1] >= bev_range[1]) & (ign[:, 1] <= bev_range[3])
+                )
+                input_dict['gt_bboxes_ignore_3d'] = ign[ign_m]
 
         return input_dict
 
@@ -2152,3 +2162,91 @@ class PadMultiViewImage(object):
         repr_str += f'size_divisor={self.size_divisor}, '
         repr_str += f'pad_val={self.pad_val})'
         return repr_str
+
+
+@PIPELINES.register_module()
+class PhotoMetricSensorAugMultiViewImage(object):
+    """Temporal-consistent photometric, night, blur, and JPEG augmentation.
+
+    Runs on the post-resize multi-view image list (e.g. 8 images of 256x704 for
+    2 cams x 4 timestamps). Applies identical random color/night/degradation
+    parameters across all timestamps in a sample so temporal feature alignment
+    is preserved while narrowing the Qirui <-> Dianchuang domain gap.
+    """
+
+    def __init__(self,
+                 color_prob=0.6,
+                 brightness_delta=24.0,
+                 contrast_range=(0.7, 1.3),
+                 saturation_range=(0.7, 1.3),
+                 night_prob=0.25,
+                 night_scale_range=(0.35, 0.75),
+                 night_gamma_range=(0.8, 1.25),
+                 noise_sigma_range=(2.0, 8.0),
+                 jpeg_prob=0.30,
+                 jpeg_quality_range=(55, 92),
+                 blur_prob=0.15):
+        self.color_prob = color_prob
+        self.brightness_delta = brightness_delta
+        self.contrast_range = contrast_range
+        self.saturation_range = saturation_range
+        self.night_prob = night_prob
+        self.night_scale_range = night_scale_range
+        self.night_gamma_range = night_gamma_range
+        self.noise_sigma_range = noise_sigma_range
+        self.jpeg_prob = jpeg_prob
+        self.jpeg_quality_range = jpeg_quality_range
+        self.blur_prob = blur_prob
+
+    def __call__(self, results):
+        imgs = results['img']
+        if not imgs:
+            return results
+
+        do_color = np.random.rand() < self.color_prob
+        delta_b = np.random.uniform(-self.brightness_delta, self.brightness_delta) if do_color else 0.0
+        alpha_c = np.random.uniform(*self.contrast_range) if do_color else 1.0
+        alpha_s = np.random.uniform(*self.saturation_range) if do_color else 1.0
+
+        do_night = np.random.rand() < self.night_prob
+        night_scale = np.random.uniform(*self.night_scale_range) if do_night else 1.0
+        night_gamma = np.random.uniform(*self.night_gamma_range) if do_night else 1.0
+        noise_sigma = np.random.uniform(*self.noise_sigma_range) if do_night else 0.0
+
+        do_blur = np.random.rand() < self.blur_prob
+        do_jpeg = np.random.rand() < self.jpeg_prob
+        jpeg_q = int(np.random.randint(self.jpeg_quality_range[0], self.jpeg_quality_range[1] + 1)) if do_jpeg else 95
+
+        if not (do_color or do_night or do_blur or do_jpeg):
+            return results
+
+        out_imgs = []
+        for img in imgs:
+            arr = img.astype(np.float32)
+            if do_color:
+                # Contrast around 128 + brightness
+                arr = (arr - 128.0) * alpha_c + 128.0 + delta_b
+                if abs(alpha_s - 1.0) > 1e-3:
+                    # Input images before NormalizeMultiviewImage are BGR
+                    gray = (0.114 * arr[..., 0] + 0.587 * arr[..., 1] + 0.299 * arr[..., 2])[..., None]
+                    arr = gray + (arr - gray) * alpha_s
+            if do_night:
+                arr = np.clip(arr, 0.0, 255.0)
+                if abs(night_gamma - 1.0) > 1e-3:
+                    arr = 255.0 * np.power(arr / 255.0, night_gamma)
+                arr = arr * night_scale
+                if noise_sigma > 0:
+                    arr = arr + np.random.normal(0.0, noise_sigma, size=arr.shape).astype(np.float32)
+            arr_u8 = np.clip(arr, 0.0, 255.0).astype(np.uint8)
+            if do_blur:
+                arr_u8 = cv2.GaussianBlur(arr_u8, (3, 3), 0.6)
+            if do_jpeg:
+                ok, enc = cv2.imencode('.jpg', arr_u8, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_q])
+                if ok:
+                    dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+                    if dec is not None:
+                        arr_u8 = dec
+            out_imgs.append(arr_u8)
+        results['img'] = out_imgs
+        return results
+

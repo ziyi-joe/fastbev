@@ -1,0 +1,74 @@
+{
+    "_note": "由 extrinsic_from_points.py 用 versionsv2/标定参数.xlsx 的已知点 PnP 求解",
+    "camera": "cam_2mp",
+    "rotation_matrix": [
+        [
+            0.009351601252216235,
+            -0.9988779953376272,
+            0.046425186960345366
+        ],
+        [
+            -0.07238059150092652,
+            -0.04698160589673339,
+            -0.9962699326394129
+        ],
+        [
+            0.9973332429674626,
+            0.005956436656885111,
+            -0.07273873338433201
+        ]
+    ],
+    "translation_vector": [
+        41.038959281749115,
+        1317.9797733573275,
+        -1809.0488316966537
+    ],
+    "camera_position_in_vehicle": [
+        1899.2369136013747,
+        113.68920444504914,
+        1179.57045801748
+    ],
+    "method": "PnP(RANSAC+SQPNP) on pre-measured image points",
+    "data_source": "versionsv2/标定参数.xlsx",
+    "num_points_used": 17,
+    "num_inliers": 17,
+    "flagged_points_included": false,
+    "excluded_groups": [
+        2
+    ],
+    "excluded_group_detail": [
+        {
+            "group": 2,
+            "rows": [
+                10,
+                11
+            ],
+            "image": "factory_cam1_20260904_115523_018",
+            "vehicle_xy_mm": [
+                5000.0,
+                415.0
+            ],
+            "reasons": [
+                "C2 整组同向偏移 32.9px (组内散布仅 1.9px), 等效实物 36mm",
+                "C3 组 RMS 34.0px 超阈值 17.6px (各组中位数 4.4px 的 4 倍)"
+            ],
+            "attribution": "本机需修正 (y+35, z+9)mm, 另一台需 (y+25, z+8)mm, 同向且量级相当(投影 26/36mm) -> 判定车体坐标录错, 两台相机都剔除",
+            "suggested_y_mm": 450.26141939071135
+        }
+    ],
+    "reprojection_rms_px": 2.0588770363350744,
+    "reprojection_max_px": 3.9731433246134706,
+    "optical_axis_pitch_down_deg": 4.171306302924639,
+    "optical_axis_yaw_deg": 0.3421871537580281,
+    "convention_x_front_y_left_z_up": true,
+    "position_std_mm": [
+        21.501208018858115,
+        10.31638822160883,
+        10.26555184355977
+    ],
+    "rotation_std_deg": [
+        0.485633265289333,
+        0.13958362041878936,
+        0.1406415093334812
+    ]
+}

@@ -62,11 +62,13 @@ class M2BevNeck(nn.Module):
                  stride=2,
                  is_transpose=True,
                  fuse=None,
-                 with_cp=False):
+                 with_cp=False,
+                 act_clip=None):
         super().__init__()
 
         self.is_transpose = is_transpose
         self.with_cp = with_cp
+        self.act_clip = None if act_clip is None else float(act_clip)
         for i in range(3):
             print('neck transpose: {}'.format(is_transpose))
 
@@ -88,6 +90,8 @@ class M2BevNeck(nn.Module):
                 act_cfg=dict(type='ReLU', inplace=True)))
         for i in range(num_layers):
             model.append(ResModule2D(out_channels, norm_cfg))
+            # Last ReLU is replaced by clamp(-act_clip, act_clip) below.
+            last_relu = not (self.act_clip is not None and i == num_layers - 1)
             model.append(ConvModule(
                 in_channels=out_channels,
                 out_channels=out_channels,
@@ -96,7 +100,7 @@ class M2BevNeck(nn.Module):
                 padding=1,
                 conv_cfg=dict(type='Conv2d'),
                 norm_cfg=norm_cfg,
-                act_cfg=dict(type='ReLU', inplace=True)))
+                act_cfg=dict(type='ReLU', inplace=True) if last_relu else None))
         self.model = nn.Sequential(*model)
 
     @auto_fp16()
@@ -112,6 +116,8 @@ class M2BevNeck(nn.Module):
 
         def _inner_forward(x):
             out = self.model.forward(x)
+            if self.act_clip is not None:
+                out = out.clamp(-self.act_clip, self.act_clip)
             return out
 
         # if bool(os.getenv("DEPLOY", False)):

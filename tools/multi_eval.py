@@ -33,9 +33,14 @@ except ImportError:
 import numpy as np
 from tqdm import tqdm
 
+from mmdet3d.core.bbox.structures.utils import xywhr2xyxyr
+from mmdet3d.ops.iou3d.iou3d_utils import boxes_iou_bev
+
 CLASSES = ('car', 'truck', 'trailer', 'bus', 'construction_vehicle',
            'bicycle', 'motorcycle', 'pedestrian', 'traffic_cone',
            'barrier')
+CLASS_NAMES = ('big_car', 'small_car', 'pedestrian', 'general_object')
+IOU_THRESHOLDS = (0.3, 0.5, 0.7)
 
 
 def parse_args():
@@ -119,75 +124,143 @@ def parse_args():
     return args
 
 
-def calculate_distance_ap(all_preds, all_gts, dist_threshold=2.0):
+def _select_boxes(boxes, mask):
+    """按 numpy/torch mask 取出 3D 框。"""
+    mask_t = torch.as_tensor(
+        np.ascontiguousarray(mask), device=boxes.tensor.device).bool()
+    return boxes[mask_t]
+
+
+def pairwise_bev_iou(boxes_a, boxes_b):
+    """旋转框 BEV IoU，形状 (Na, Nb)。
+
+    ``.bev`` 是 XYWHR（中心、长宽、yaw）。CUDA kernel 需要 XYXYR。
+    相交面积除以并集面积，朝向参与计算。
     """
-    基于中心点距离匹配的 mAP 计算
-    dist_threshold: 距离阈值（米），NuScenes 常用 0.5m, 1.0m, 2.0m, 4.0m
+    if len(boxes_a) == 0 or len(boxes_b) == 0:
+        return boxes_a.tensor.new_zeros((len(boxes_a), len(boxes_b)))
+    bev_a = xywhr2xyxyr(boxes_a.bev).float().cuda().contiguous()
+    bev_b = xywhr2xyxyr(boxes_b.bev).float().cuda().contiguous()
+    return boxes_iou_bev(bev_a, bev_b).cpu()
+
+
+def _class_name(label):
+    label = int(label)
+    if 0 <= label < len(CLASS_NAMES):
+        return CLASS_NAMES[label]
+    return str(label)
+
+
+def _average_precision(scores, tps, fps, total_gts):
+    """按分数从高到低做 all-point interpolated AP。没有预测时 AP 为 0。
+
+    精度先取右侧最大值包络，再对召回从 0 积到 1。这样第一次命中之前的面积也会算进去。
+    """
+    if total_gts == 0 or len(scores) == 0:
+        return 0.0
+    scores = np.asarray(scores, dtype=np.float64)
+    tps = np.asarray(tps, dtype=np.float64)
+    fps = np.asarray(fps, dtype=np.float64)
+    order = np.argsort(-scores, kind='mergesort')
+    tps = np.cumsum(tps[order])
+    fps = np.cumsum(fps[order])
+    recalls = tps / total_gts
+    precisions = tps / np.maximum(tps + fps, 1e-8)
+    mrec = np.concatenate(([0.0], recalls, [1.0]))
+    mpre = np.concatenate(([0.0], precisions, [0.0]))
+    for i in range(mpre.size - 1, 0, -1):
+        mpre[i - 1] = max(mpre[i - 1], mpre[i])
+    change = np.where(mrec[1:] != mrec[:-1])[0]
+    ap = np.sum((mrec[change + 1] - mrec[change]) * mpre[change + 1])
+    return float(ap)
+
+
+def _match_frame(scores, ious, iou_threshold):
+    """同一帧、同一类内按分数贪心匹配。每个 GT 最多配一个预测。"""
+    order = np.argsort(-np.asarray(scores, dtype=np.float64))
+    tps, fps, out_scores = [], [], []
+    if ious is None:
+        for idx in order:
+            tps.append(0)
+            fps.append(1)
+            out_scores.append(float(scores[idx]))
+        return tps, fps, out_scores
+
+    matched = torch.zeros(ious.shape[1], dtype=torch.bool)
+    for idx in order:
+        row = ious[idx].clone()
+        row[matched] = -1
+        max_iou, gt_idx = row.max(dim=0)
+        if float(max_iou) >= iou_threshold:
+            tps.append(1)
+            fps.append(0)
+            matched[gt_idx] = True
+        else:
+            tps.append(0)
+            fps.append(1)
+        out_scores.append(float(scores[idx]))
+    return tps, fps, out_scores
+
+
+def calculate_bev_iou_ap(all_preds, all_gts, iou_thresholds=IOU_THRESHOLDS):
+    """用旋转 BEV IoU 匹配，再按阈值算各类 AP。
+
+    返回 (mAP, per_class_ap)。per_class_ap[label][thr] 是该类在该 IoU 下的 AP。
+    每个 GT 只会被分数最高、且 IoU 达到阈值的预测匹配一次。
     """
     all_labels_list = [g['labels'] for g in all_gts if len(g['labels']) > 0]
     if not all_labels_list:
-        return 0
+        return 0.0, {}
     unique_labels = np.unique(np.concatenate(all_labels_list))
+    iou_thresholds = tuple(iou_thresholds)
+
+    # 每个类先算一次 IoU，多个阈值共用
+    class_frames = {}
+    for label in unique_labels:
+        total_gts = 0
+        frames = []
+        for pred, gt in zip(all_preds, all_gts):
+            g_mask = gt['labels'] == label
+            total_gts += int(np.count_nonzero(g_mask))
+            p_mask = pred['labels'] == label
+            if not np.any(p_mask):
+                continue
+            scores = np.asarray(pred['scores'][p_mask], dtype=np.float64)
+            if not np.any(g_mask):
+                frames.append((scores, None))
+                continue
+            ious = pairwise_bev_iou(
+                _select_boxes(pred['boxes'], p_mask),
+                _select_boxes(gt['boxes'], g_mask))
+            frames.append((scores, ious))
+        class_frames[int(label)] = (frames, total_gts)
+
+    per_class_ap = {}
     aps = []
-    class_name = ['big_car', 'small_car', 'pedestrian', 'general_object']
-
-    for i, label in enumerate(unique_labels):
-        scores, tps, fps = [], [], []
-        total_gts = sum([sum(g['labels'] == label) for g in all_gts])
-
-        if total_gts == 0:
-            continue
-
-        for p, g in zip(all_preds, all_gts):
-            p_mask = p['labels'] == label
-            g_mask = g['labels'] == label
-
-            if not p_mask.any():
+    for thr in iou_thresholds:
+        print(f"\n--- Calculating AP for BEV IoU Threshold: {thr:.2f} ---")
+        thr_aps = []
+        for label in unique_labels:
+            label = int(label)
+            frames, total_gts = class_frames[label]
+            if total_gts == 0:
                 continue
+            scores, tps, fps = [], [], []
+            for frame_scores, ious in frames:
+                ftps, ffps, fscores = _match_frame(frame_scores, ious, thr)
+                tps.extend(ftps)
+                fps.extend(ffps)
+                scores.extend(fscores)
+            ap = _average_precision(scores, tps, fps, total_gts)
+            per_class_ap.setdefault(label, {})[thr] = ap
+            thr_aps.append(ap)
+            aps.append(ap)
+            print(f"Class {_class_name(label)} AP@IoU={thr:.2f}: {ap:.4f}")
+        if thr_aps:
+            print(f"mAP@IoU={thr:.2f}: {float(np.mean(thr_aps)):.4f}")
 
-            p_centers = p['boxes'].gravity_center[p_mask][:, :2]
-            p_score = p['scores'][p_mask]
-
-            if not g_mask.any():
-                fps.extend([1] * len(p_centers))
-                tps.extend([0] * len(p_centers))
-                scores.extend(p_score.tolist())
-                continue
-
-            g_centers = g['boxes'].gravity_center[g_mask][:, :2]
-
-            dists = torch.cdist(p_centers, g_centers, p=2)
-
-            sort_idx = np.argsort(-p_score)
-            matched_gts = set()
-
-            for idx in sort_idx:
-                min_dist, argmin_dist = dists[idx].min(dim=0)
-                if min_dist < dist_threshold and argmin_dist.item() not in matched_gts:
-                    tps.append(1)
-                    fps.append(0)
-                    matched_gts.add(argmin_dist.item())
-                else:
-                    tps.append(0)
-                    fps.append(1)
-                scores.append(p_score[idx])
-
-        scores = np.array(scores)
-        tps = np.array(tps)
-        fps = np.array(fps)
-
-        sort_indices = np.argsort(-scores)
-        tps = np.cumsum(tps[sort_indices])
-        fps = np.cumsum(fps[sort_indices])
-
-        recalls = tps / total_gts
-        precisions = tps / (tps + fps)
-
-        ap = np.trapz(precisions, recalls) if len(recalls) > 0 else 0
-        aps.append(ap)
-        print(f"Class {class_name[i]} AP@{dist_threshold}m: {ap:.4f}")
-
-    return np.mean(aps) if aps else 0
+    mean_ap = float(np.mean(aps)) if aps else 0.0
+    return mean_ap, per_class_ap
 
 
 def main():
@@ -319,18 +392,22 @@ def main():
                     all_preds.append(all_preds_gathered[r][idx])
                     all_gts.append(all_gts_gathered[r][idx])
 
-        thresholds = [0.5, 1.0, 2.0, 4.0]
-        mAPs = []
-        for d_thresh in thresholds:
-            print(f"\n--- Calculating AP for Distance Threshold: {d_thresh}m ---")
-            current_map = calculate_distance_ap(
-                all_preds, all_gts, dist_threshold=d_thresh)
-            mAPs.append(current_map)
-
-        final_nusc_map = np.mean(mAPs)
-        print(f"\n" + "=" * 30)
-        print(f"Final NuScenes Style mAP: {final_nusc_map:.4f}")
+        final_map, per_class_ap = calculate_bev_iou_ap(
+            all_preds, all_gts, iou_thresholds=IOU_THRESHOLDS)
+        print("\n" + "=" * 30)
+        print(f"Final BEV IoU mAP "
+              f"@ {', '.join(f'{t:.2f}' for t in IOU_THRESHOLDS)}: "
+              f"{final_map:.4f}")
         print("=" * 30)
+        header = "Class".ljust(16) + "".join(
+            f"IoU@{t:.2f}".rjust(10) for t in IOU_THRESHOLDS)
+        print(header)
+        for label, ap_by_thr in per_class_ap.items():
+            row = _class_name(label).ljust(16)
+            row += "".join(
+                f"{ap_by_thr.get(t, 0.0):.4f}".rjust(10)
+                for t in IOU_THRESHOLDS)
+            print(row)
 
         if args.out:
             import pickle

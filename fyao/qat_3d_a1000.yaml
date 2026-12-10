@@ -1,0 +1,35 @@
+# PTQ init for 1020_3d_model.onnx. Four BEV inputs stay paired by filename.
+model_path: /data_nas/ziyi/onnx/1020_3d_model.onnx
+model_name: fastbev_1020_3d
+net_batch_size: 1
+device_engine: A1000B0
+Quant:
+  inputs:
+  - name: bev_feat0
+    data_reader_method: npy_folder_data_reader
+    input_data_set_path: /data_nas/fyao/dump_data/qat_1020_bst/3d/bev_feat0
+    non_image_input: True
+  - name: bev_feat1
+    data_reader_method: npy_folder_data_reader
+    input_data_set_path: /data_nas/fyao/dump_data/qat_1020_bst/3d/bev_feat1
+    non_image_input: True
+  - name: bev_feat2
+    data_reader_method: npy_folder_data_reader
+    input_data_set_path: /data_nas/fyao/dump_data/qat_1020_bst/3d/bev_feat2
+    non_image_input: True
+  - name: bev_feat3
+    data_reader_method: npy_folder_data_reader
+    input_data_set_path: /data_nas/fyao/dump_data/qat_1020_bst/3d/bev_feat3
+    non_image_input: True
+  size_limit: 200
+  accuracy_level: 1
+
+#以下为fyao增加参数
+manual_calib_dict:
+  bev_feat0: fixed_-2_2
+  bev_feat1: fixed_-2_2
+  bev_feat2: fixed_-2_2
+  bev_feat3: fixed_-2_2
+  /Concat_output_0: fixed_-2_2
+
+
