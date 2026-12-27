@@ -2,6 +2,7 @@
 import argparse
 import mmcv
 import os
+import sys
 import torch
 import warnings
 from mmcv import Config, DictAction
@@ -17,7 +18,6 @@ import copy
 
 mmdet3d_root = os.environ.get('MMDET3D')
 if mmdet3d_root is not None and osp.exists(mmdet3d_root):
-    import sys
     sys.path.insert(0, mmdet3d_root)
     print(f"using mmdet3d: {mmdet3d_root}")
 
@@ -47,6 +47,11 @@ def parse_args():
 
 def main():
     args = parse_args()
+
+    # Packaged configs such as DC500 import dc500_head from the config directory.
+    cfg_dir = osp.dirname(osp.abspath(args.config))
+    if cfg_dir not in sys.path:
+        sys.path.insert(0, cfg_dir)
 
     cfg = Config.fromfile(args.config)
 

@@ -3,6 +3,7 @@ import argparse
 import json
 import mmcv
 import os
+import sys
 import torch
 import warnings
 import yaml
@@ -15,7 +16,6 @@ from os import path as osp
 
 mmdet3d_root = os.environ.get('MMDET3D')
 if mmdet3d_root is not None and osp.exists(mmdet3d_root):
-    import sys
     sys.path.insert(0, mmdet3d_root)
     print(f"using mmdet3d: {mmdet3d_root}")
 
@@ -38,7 +38,9 @@ from mmdet3d.core.bbox import LiDARInstance3DBoxes
 import copy
 import numpy as np
 from collections import deque
-from infer_differential import cal_cam_output, get_system_aeb_level
+from infer_differential import (cal_cam_output, frame_period, get_system_aeb_level,
+                                parse_dump_timestamp, yaw_delta_to_rate)
+from yaw_sincos2 import output_yaw_deltas
 from sklearn.cluster import DBSCAN
 from sklearn.decomposition import PCA
 
@@ -289,17 +291,23 @@ class EgoGlobalPose(object):
         self.ego2global = self.ego2global @ ego_step_transform(vel, yawrate, dt)
 
 
-def get_ego_transforms(ego_vels, ego_yawrates, dt=0.5):
+def get_ego_transforms(ego_vels, ego_yawrates, dt=0.5, dts=None):
     """
     计算历史帧到当前帧的变换矩阵
     :param ego_vels: 速度列表 [..., v_{t-2}, v_{t-1}, v_t]
-    :param ego_yawrates: 角速度列表 [..., w_{t-2}, w_{t-1}, w_t]
-    :param dt: 帧间时间间隔 (秒)
+    :param ego_yawrates: 角速度列表 [..., w_{t-2}, w_{t-1}, w_t]，单位 rad/s
+    :param dt: 帧间时间间隔 (秒)。dts 给出时按每一帧自己的间隔。
+    :param dts: 与 ego_vels 等长，第 i 项是进入该帧的时间间隔
     :return: 4个 4x4 矩阵的列表 [T_{t-3->t}, T_{t-2->t}, T_{t-1->t}]
     """
 
     def get_local_transform(v, w, delta_t):
         return ego_step_transform(v, w, delta_t)
+
+    def step_dt(index):
+        if dts is None:
+            return dt
+        return float(dts[index])
 
     # 存储相邻帧之间的变换: T_{t-3->t-2}, T_{t-2->t-1}, T_{t-1->t}
     adj_transforms = []
@@ -307,7 +315,7 @@ def get_ego_transforms(ego_vels, ego_yawrates, dt=0.5):
     for i in range(-2, -5, -1):
         v = ego_vels[i]
         w = ego_yawrates[i]
-        adj_transforms.append(get_local_transform(v, w, dt))
+        adj_transforms.append(get_local_transform(v, w, step_dt(i)))
 
     # 通过矩阵乘法累积到当前帧 (Target: Current Frame t)
     # T_{t-1 -> t}
@@ -594,6 +602,32 @@ def sigmoid(x):
     return 1 / (1 + np.exp(-x))
 
 
+def onnx_output_channels(session, name):
+    for item in session.get_outputs():
+        if item.name == name:
+            shape = item.shape
+            if len(shape) >= 2 and isinstance(shape[1], int):
+                return shape[1]
+            return None
+    return None
+
+
+def check_bbox_head_matches_onnx(model, onnx_3d):
+    """DC500 yaw80 ONNX keeps 80-channel bbox_pred; old heads expect 72."""
+    bbox_ch = onnx_output_channels(onnx_3d, 'bbox_pred')
+    head_name = type(model.bbox_head).__name__
+    print(f'3D bbox_pred channels={bbox_ch}, bbox_head={head_name}')
+    if bbox_ch == 80 and head_name != 'DC500Yaw80Head':
+        raise RuntimeError(
+            'This 3D ONNX uses yaw80 bbox_pred [N,80,H,W] with '
+            'sin(2dr)/cos(2dr). Use the DC500 inference.py so '
+            'DC500Yaw80Head can restore yaw before NMS.')
+    if bbox_ch == 72 and head_name == 'DC500Yaw80Head':
+        raise RuntimeError(
+            'DC500Yaw80Head expects yaw80 bbox_pred [N,80,H,W], '
+            f'but the 3D ONNX bbox_pred channels={bbox_ch}.')
+
+
 def render_bev_panel(bev_map, boxes_3d, labels_3d, voxel_size, pc_range,
                      scale=4, cam_output=None):
     """Top-down BEV. +x is up, +y (left) is image left.
@@ -702,6 +736,38 @@ def stack_front_and_bev(front_bgr, bev_bgr, front_scale=2.0):
     return np.concatenate([bev_bgr, gap, front], axis=1)
 
 
+AEB_LEVEL_NAMES = {
+    0: '无报警', 1: 'W1软提醒', 2: 'W2强提醒',
+    3: 'B1部分刹车', 4: 'B2中度刹车', 5: 'B3紧急全刹',
+}
+# cv2.putText only has Latin glyphs. Chinese bytes are drawn as '?'.
+AEB_LEVEL_BANNER = {
+    0: 'AEB 0',
+    1: 'AEB 1 W1',
+    2: 'AEB 2 W2',
+    3: 'AEB 3 B1',
+    4: 'AEB 4 B2',
+    5: 'AEB 5 B3',
+}
+
+
+def draw_aeb_banner(img, level):
+    """Draw the system AEB level at the top center of the stacked image."""
+    level = int(level)
+    text = AEB_LEVEL_BANNER.get(level, f'AEB {level}')
+    color = (0, 0, 255) if level >= 1 else (0, 220, 0)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = max(img.shape[0] / 640.0, 0.9)
+    thickness = max(2, int(round(font_scale * 2)))
+    (tw, th), _ = cv2.getTextSize(text, font, font_scale, thickness)
+    x = max(0, (img.shape[1] - tw) // 2)
+    y = th + 14
+    draw_overlay_text(
+        img, text, (x, y), color=color, font_scale=font_scale,
+        thickness=thickness)
+    return img
+
+
 # Raw dianchuang AEBS dump and 0908config.npu.json intrinsics are both 704x256.
 # ego2cam is in meters and is used as stored.
 IMG_W, IMG_H = 704, 256
@@ -780,8 +846,10 @@ def load_raw_frame(data_dir, ts):
     if not os.path.exists(vel_path) or not os.path.exists(yaw_path):
         return None
     vel = float(np.fromfile(vel_path, dtype=np.float32)[0])
-    yawrate = float(np.fromfile(yaw_path, dtype=np.float32)[0])
-    return dict(ts=ts, img0=img0, img1=img1, vel=vel, yawrate=yawrate)
+    # The bin matches JSON yaw_delta: radians over this frame, not rad/s.
+    yaw_delta = float(np.fromfile(yaw_path, dtype=np.float32)[0])
+    return dict(ts=ts, img0=img0, img1=img1, vel=vel,
+                yaw_delta=yaw_delta, timestamp=parse_dump_timestamp(ts))
 
 
 def stack_multiview_imgs(frames, mean, std, to_rgb=True, n_times=N_TIMES):
@@ -822,6 +890,11 @@ def main():
 
     if args.out is not None and not args.out.endswith(('.pkl', '.pickle')):
         raise ValueError('The output file must be a pkl file.')
+
+    # Packaged configs such as DC500 import dc500_head from the config directory.
+    cfg_dir = osp.dirname(osp.abspath(args.config))
+    if cfg_dir not in sys.path:
+        sys.path.insert(0, cfg_dir)
 
     cfg = Config.fromfile(args.config)
     if args.cfg_options is not None:
@@ -908,6 +981,10 @@ def main():
     lateral_zone_y = det_cfg['lateral_zone_y']
     lateral_vel_thresh = det_cfg['lateral_vel_thresh']
     lateral_threat_level = det_cfg['lateral_threat_level']
+    # 车身半宽 0.90 m（左右 0.82/0.98），前保险杠在原点前方约 3.44 m。
+    ego_half_width = float(det_cfg.get('ego_half_width', 0.95))
+    ego_front = float(det_cfg.get('ego_front', 3.44))
+    ego_rear = float(det_cfg.get('ego_rear', -0.90))
     cls_thr = lane_cfg['cls_thr']
     min_pixel = lane_cfg['min_pixel']
     dbscan_eps, dbscan_min_samples = lane_cfg['DBSCAN_param']
@@ -918,6 +995,12 @@ def main():
 
     onnx_2d = ort.InferenceSession(args.onnx_2d)
     onnx_3d = ort.InferenceSession(args.onnx_3d)
+    check_bbox_head_matches_onnx(model, onnx_3d)
+    output_names = ['dir_cls_preds', 'bbox_pred', 'cls_score',
+                    'pred_bev_map', 'instance_map']
+    has_yaw_pairs = any(o.name == 'yaw_sincos2' for o in onnx_3d.get_outputs())
+    if has_yaw_pairs:
+        output_names.append('yaw_sincos2')
 
     use_kalman = not args.no_kalman
     kf_max_age = track_len if args.kf_max_age is None else args.kf_max_age
@@ -931,6 +1014,9 @@ def main():
     bbox_infos = deque([{}, {}, {}])
     ego_vels = deque([])
     ego_yawrates = deque([])
+    ego_dts = deque([])
+    aeb_tracks = {'next_id': 1, 'prev': [], 'gaps': {}, 'time': 0.0}
+    prev_stamp = None
     # 4 帧给 BEV 时序对齐；track_len 给 AEB 跟踪，两者取较长者
     ego_hist_len = max(N_TIMES, track_len)
     frame_buf = deque(maxlen=N_TIMES)
@@ -950,12 +1036,21 @@ def main():
         i += 1
         frame_buf.append(frame)
 
+        dt = frame_period(prev_stamp, frame['timestamp'], fallback=DT)
+        if frame['timestamp'] is not None:
+            prev_stamp = frame['timestamp']
+        else:
+            prev_stamp = (0.0 if prev_stamp is None else prev_stamp) + dt
+        frame['dt'] = dt
+        frame['yawrate'] = yaw_delta_to_rate(frame['yaw_delta'], dt)
         ego_cur_vel = frame['vel']
         ego_vels.append(ego_cur_vel)
         ego_yawrates.append(frame['yawrate'])
+        ego_dts.append(dt)
         if len(ego_vels) > ego_hist_len:
             ego_vels.popleft()
             ego_yawrates.popleft()
+            ego_dts.popleft()
 
         img = stack_multiview_imgs(frame_buf, img_mean, img_std, img_to_rgb)
         img_metas = make_img_metas(IMG_H, IMG_W, origin)
@@ -968,7 +1063,8 @@ def main():
 
         # 通过 ego 速度和 yawrate 计算历史 ego 到当前 ego 的转换矩阵
         if i > track_len:
-            histego2curego_T = get_ego_transforms(ego_vels, ego_yawrates, dt=DT)
+            histego2curego_T = get_ego_transforms(
+                ego_vels, ego_yawrates, dt=DT, dts=ego_dts)
         else:
             histego2curego_T = [np.eye(4) for _ in range(N_TIMES)]
         for j in range(N_TIMES):
@@ -996,9 +1092,10 @@ def main():
             'bev_feat2': bev_feat[2].detach().cpu().numpy(),
             'bev_feat3': bev_feat[3].detach().cpu().numpy(),
         }
-        output = onnx_3d.run(
-            ['dir_cls_preds', 'bbox_pred', 'cls_score', 'pred_bev_map',
-             'instance_map'], input_dict)
+        output = onnx_3d.run(output_names, input_dict)
+        if has_yaw_pairs:
+            yaw = output_yaw_deltas(output[1], output[5])
+            img_metas['post_nms_yaw_deltas'] = [torch.from_numpy(yaw[0]).cuda()]
         dir_cls_preds = torch.from_numpy(output[0]).cuda()
         bbox_pred = torch.from_numpy(output[1]).cuda()
         cls_score = torch.from_numpy(output[2]).cuda()
@@ -1014,24 +1111,32 @@ def main():
         if use_kalman:
             boxes, labels, scores = _unpack_result(bbox_results)
             smoothed = tracker.step(
-                boxes, labels, scores, ego_pose.ego2global, None)
+                boxes, labels, scores, ego_pose.ego2global, frame['timestamp'])
             _write_boxes(bbox_results, smoothed)
-            ego_pose.advance(ego_cur_vel, frame['yawrate'], DT)
+            ego_pose.advance(ego_cur_vel, frame['yawrate'], frame['dt'])
         front_img = frame['img0'].copy()
 
         bbox_infos.append(bbox_results[0])
         if len(bbox_infos) > track_len:
             bbox_infos.popleft()
 
-        # 至少3帧后，开始输出
+        # 至少 track_len 帧后，开始输出
         if i <= track_len:
             continue
-        cam_output = cal_cam_output(list(bbox_infos),
-                                    list(ego_vels),
-                                    list(ego_yawrates),
+        lane_vectors = lane_postprocess(bev_map, instance_map,
+                                        voxel_size=tuple(voxel_size_2d),
+                                        pc_range=tuple(pc_range),
+                                        cls_thr=cls_thr,
+                                        min_pixel=min_pixel,
+                                        dbscan_eps=dbscan_eps,
+                                        dbscan_min_samples=int(dbscan_min_samples))
+        cam_output = cal_cam_output(list(bbox_infos)[-track_len:],
+                                    list(ego_vels)[-track_len:],
+                                    list(ego_yawrates)[-track_len:],
                                     det_thresh=det_thresh,
                                     track_len=track_len,
-                                    DT=DT,
+                                    DT=frame['dt'],
+                                    frame_dt=list(ego_dts)[-track_len:],
                                     max_connect_dist=max_connect_dist,
                                     front_thresh=front_thresh,
                                     ttc_w1=ttc_w1,
@@ -1041,34 +1146,37 @@ def main():
                                     ttc_b3=ttc_b3,
                                     lateral_zone_y=lateral_zone_y,
                                     lateral_vel_thresh=lateral_vel_thresh,
-                                    lateral_threat_level=lateral_threat_level)
+                                    lateral_threat_level=lateral_threat_level,
+                                    lane_vectors=lane_vectors,
+                                    tracker_state=aeb_tracks,
+                                    ego_half_width=ego_half_width,
+                                    ego_front=ego_front,
+                                    ego_rear=ego_rear)
         cam_output['System_AEB_level'] = get_system_aeb_level(cam_output)
         # 打印AEBS报警等级
         aeb_level = cam_output['System_AEB_level']
-        aeb_names = {0: '无报警', 1: 'W1软提醒', 2: 'W2强提醒',
-                     3: 'B1部分刹车', 4: 'B2中度刹车', 5: 'B3紧急全刹'}
         print(f"[AEBS] frame {i}: System_AEB_level={aeb_level} "
-              f"({aeb_names[aeb_level]}) "
+              f"({AEB_LEVEL_NAMES[aeb_level]}) "
+              f"path={cam_output.get('path_source', '')} "
+              f"dt={frame['dt']:.3f}s yaw_delta={frame['yaw_delta']:.5f}rad "
+              f"yawrate={frame['yawrate']:.3f}rad/s "
               f"自车速度={ego_cur_vel:.2f}m/s ({ego_cur_vel * 3.6:.1f}km/h)")
         for k in range(len(cam_output['AEB_level'])):
             if cam_output['AEB_level'][k] >= 1:
                 rel_vx = cam_output['Obstacle_Rel_Vel_X'][k]
                 rel_vy = cam_output['Obstacle_Rel_Vel_Y'][k]
-                abs_vx = rel_vx + ego_cur_vel  # 障碍物绝对纵向速度
-                print(f"  障碍物{k}: level={cam_output['AEB_level'][k]} "
+                abs_vx = rel_vx + ego_cur_vel
+                print(f"  id={cam_output['track_id'][k]} "
+                      f"assoc={cam_output['assoc_status'][k]} "
+                      f"vel={cam_output['vel_source'][k]} "
+                      f"level={cam_output['AEB_level'][k]} "
                       f"TTC={cam_output['Obstacle_TTC'][k]:.2f}s "
                       f"pos=({cam_output['Obstacle_Pos_X'][k]:.1f}, "
                       f"{cam_output['Obstacle_Pos_Y'][k]:.1f})m "
+                      f"gap={cam_output['path_gap'][k]:.1f}m "
+                      f"lat={cam_output['lat_offset'][k]:.1f}m "
                       f"rel_v=({rel_vx:.2f}, {rel_vy:.2f})m/s "
                       f"abs_vx={abs_vx:.2f}m/s ({abs_vx * 3.6:.1f}km/h)")
-        # 车道线后处理
-        lane_vectors = lane_postprocess(bev_map, instance_map,
-                                        voxel_size=tuple(voxel_size_2d),
-                                        pc_range=tuple(pc_range),
-                                        cls_thr=cls_thr,
-                                        min_pixel=min_pixel,
-                                        dbscan_eps=dbscan_eps,
-                                        dbscan_min_samples=int(dbscan_min_samples))
         vis_ego2cam = ego2cam0
         real_intr = intrinsic0
         bev_clr = {
@@ -1116,6 +1224,7 @@ def main():
             bev_map, bbox_results[0]['boxes_3d'], bbox_results[0]['labels_3d'],
             voxel_size_2d, pc_range, scale=4, cam_output=cam_output)
         show_imgs = stack_front_and_bev(show_imgs, bev_panel)
+        draw_aeb_banner(show_imgs, aeb_level)
         cv2.imwrite(f"{save_path}/{i}.jpg", show_imgs)
         print(f"img save to {save_path}/{i}.jpg")
 

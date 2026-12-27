@@ -10,13 +10,16 @@ from os import path as osp
 
 sys.path.insert(0, osp.dirname(osp.abspath(__file__)))
 
+import json
+
 import mmcv
+import numpy as np
 import torch
 from mmcv import Config
 from mmcv.parallel import MMDataParallel, MMDistributedDataParallel
-from mmcv.runner import (HOOKS, DistSamplerSeedHook, EpochBasedRunner,
+from mmcv.runner import (HOOKS, DistSamplerSeedHook, EpochBasedRunner, Hook,
                          OptimizerHook, build_optimizer, build_runner,
-                         get_dist_info, init_dist)
+                         get_dist_info, init_dist, load_checkpoint)
 from mmcv.utils import build_from_cfg
 
 from mmdet import __version__ as mmdet_version
@@ -33,6 +36,101 @@ from mmdet3d.models import build_model
 from mmdet3d.utils import collect_env, get_root_logger as get_mmdet3d_logger
 
 from train import parse_args
+from eval_dianchuang_metrics import IGNORE, evaluate_predictions, print_report
+
+
+class QATMapEvalHook(Hook):
+    """Run the Dianchuang val mAP on the attached QAT graphs."""
+
+    def __init__(self, dataloader, interval=2000):
+        self.dataloader = dataloader
+        self.interval = int(interval)
+        self._last_eval_iter = None
+
+    def before_run(self, runner):
+        self._evaluate(runner, 0)
+
+    def after_train_iter(self, runner):
+        cur = runner.iter + 1
+        if self.interval > 0 and cur % self.interval == 0:
+            self._evaluate(runner, cur)
+
+    def after_run(self, runner):
+        cur = runner.iter
+        if self._last_eval_iter != cur:
+            self._evaluate(runner, cur)
+
+    def _evaluate(self, runner, cur_iter):
+        if self._last_eval_iter == cur_iter:
+            return
+        model = runner.model
+        was_training = model.training
+        model.eval()
+        preds, gts = [], []
+        dataset = self.dataloader.dataset
+        runner.logger.info(
+            'QAT val mAP at iter %d on %d frames', cur_iter, len(dataset))
+        for data in self.dataloader:
+            with torch.no_grad():
+                result = model(return_loss=False, rescale=True, **data)
+            if isinstance(result, tuple):
+                result = result[0]
+            labels = result[0]['labels_3d'].cpu().numpy()
+            scores = result[0]['scores_3d'].cpu().numpy()
+            boxes = result[0]['boxes_3d']
+            keep = np.where(labels != IGNORE)[0]
+            p_boxes = boxes[keep]
+            p_centers = p_boxes.gravity_center[:, :2].detach().cpu().numpy().astype(
+                np.float32)
+            p_tensor = p_boxes.tensor.detach().cpu().numpy().astype(np.float32)
+            if len(p_tensor):
+                p_tensor[:, :2] = p_centers
+
+            gt_labels = data['gt_labels_3d'].data[0][0].cpu().numpy()
+            gt_boxes = data['gt_bboxes_3d'].data[0][0]
+            g_keep = np.where(gt_labels != IGNORE)[0]
+            g_boxes = gt_boxes[g_keep]
+            g_centers = g_boxes.gravity_center[:, :2].detach().cpu().numpy().astype(
+                np.float32)
+            g_tensor = g_boxes.tensor.detach().cpu().numpy().astype(np.float32)
+            if len(g_tensor):
+                g_tensor[:, :2] = g_centers
+
+            preds.append({
+                'centers': p_centers,
+                'tensor': p_tensor,
+                'scores': scores[keep],
+                'labels': labels[keep],
+            })
+            gts.append({
+                'centers': g_centers,
+                'tensor': g_tensor,
+                'labels': gt_labels[g_keep],
+            })
+
+        res = evaluate_predictions(preds, gts)
+        res['iter'] = cur_iter
+        res['frames'] = len(preds)
+        print_report('qat_iter_{}'.format(cur_iter), res)
+        runner.logger.info(
+            'QAT val iter %d Overall mAP: %.4f | small_car=%.4f big_car=%.4f pedestrian=%.4f',
+            cur_iter,
+            res['mAP'],
+            res['per_class']['small_car']['AP'] or 0.0,
+            res['per_class']['big_car']['AP'] or 0.0,
+            res['per_class']['pedestrian']['AP'] or 0.0,
+        )
+        out_dir = osp.join(runner.work_dir, 'eval_map')
+        mmcv.mkdir_or_exist(out_dir)
+        out_path = osp.join(out_dir, 'iter_{}.json'.format(cur_iter))
+        with open(out_path, 'w') as f:
+            json.dump(res, f, indent=2)
+        runner.logger.info('Wrote %s', out_path)
+        runner.log_buffer.output['mAP'] = float(res['mAP'])
+        runner.log_buffer.ready = True
+        self._last_eval_iter = cur_iter
+        if was_training:
+            model.train()
 
 
 def _tuning_accelerator(config_path, onnx_path, json_path, result_path):
@@ -185,11 +283,10 @@ def train_detector_qat(model, dataset, cfg, accelerators, distributed=False,
             workers_per_gpu=cfg.data.workers_per_gpu,
             dist=distributed,
             shuffle=False)
-        from mmdet.core import DistEvalHook, EvalHook
         eval_cfg = cfg.get('evaluation', {})
-        eval_cfg['by_epoch'] = cfg.runner['type'] != 'IterBasedRunner'
-        eval_hook = DistEvalHook if distributed else EvalHook
-        runner.register_hook(eval_hook(val_dataloader, **eval_cfg), priority='LOW')
+        interval = int(eval_cfg.get('interval', 2000))
+        runner.register_hook(
+            QATMapEvalHook(val_dataloader, interval=interval), priority='LOW')
 
     if cfg.get('custom_hooks', None):
         for hook_cfg in cfg.custom_hooks:
@@ -261,6 +358,16 @@ def main():
     model = build_model(
         cfg.model, train_cfg=cfg.get('train_cfg'), test_cfg=cfg.get('test_cfg'))
     model.init_weights()
+    float_ckpt = cfg.get('qat_float_checkpoint', None)
+    if float_ckpt:
+        load_checkpoint(model, float_ckpt, map_location='cpu', strict=False)
+        logger.info('Loaded float teacher weights from %s', float_ckpt)
+    model.qat_bbox_kd = cfg.get('qat_bbox_kd', None)
+    model.qat_head_kd = cfg.get('qat_head_kd', None)
+    if model.qat_head_kd:
+        logger.info('head distillation: %s', model.qat_head_kd)
+    elif model.qat_bbox_kd:
+        logger.info('bbox_pred distillation: %s', model.qat_bbox_kd)
     accelerators = attach_qat(model, cfg.work_dir, cfg)
     logger.info('QAT graphs attached. Float parameters are frozen.')
 

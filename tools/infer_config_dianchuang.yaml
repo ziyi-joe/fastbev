@@ -16,8 +16,12 @@ det_3d:
   det_thresh: 0.3
   # 前后帧目标关联最大距离 (米)。30fps 下目标每帧位移通常 <1.5m，3m 过松会串旁车
   max_connect_dist: 1.5
-  # 纵向TTC走廊半宽 (米), 标准车道半宽
+  # 旧版固定横向走廊。路径重叠报警不再用它筛目标，只留给旧调用兼容。
   front_thresh: 3.5
+  # 车身轮廓。半宽含约 5 cm 余量；前/后保险杠相对自车原点。
+  ego_half_width: 0.95
+  ego_front: 3.44
+  ego_rear: -0.90
   # 5档AEB TTC阈值 (秒)
   ttc_w1: 4.0                 # W1: 软提醒
   ttc_w2: 3.0                 # W2: 强提醒

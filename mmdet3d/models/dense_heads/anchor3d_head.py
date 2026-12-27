@@ -505,8 +505,12 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         mlvl_bboxes = []
         mlvl_scores = []
         mlvl_dir_scores = []
-        for cls_score, bbox_pred, dir_cls_pred, anchors in zip(
-                cls_scores, bbox_preds, dir_cls_preds, mlvl_anchors):
+        # Optional [A,H,W] residuals per level. Carry them through top-k and
+        # the same NMS selection as the unmodified boxes.
+        yaw_deltas = input_meta.get('post_nms_yaw_deltas')
+        output_yaws = []
+        levels = zip(cls_scores, bbox_preds, dir_cls_preds, mlvl_anchors)
+        for level, (cls_score, bbox_pred, dir_cls_pred, anchors) in enumerate(levels):
             assert cls_score.size()[-2:] == bbox_pred.size()[-2:]
             assert cls_score.size()[-2:] == dir_cls_pred.size()[-2:]
             dir_cls_pred = dir_cls_pred.permute(1, 2, 0).reshape(-1, 2)  # 16,100,100,-> 100,100,16 -> 80000,2
@@ -522,6 +526,7 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                                           0).reshape(-1, self.box_code_size)  # 72,100,100, -> 100,100,72 -> 80000,9
 
             nms_pre = cfg.get('nms_pre', -1)
+            topk_inds = None
             if nms_pre > 0 and scores.shape[0] > nms_pre:
                 if self.use_sigmoid_cls:
                     max_scores, _ = scores.max(dim=1)
@@ -534,6 +539,11 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                 dir_cls_score = dir_cls_score[topk_inds]  # 80000 -> 1000
 
             bboxes = self.bbox_coder.decode(anchors, bbox_pred)
+            if yaw_deltas is not None:
+                yaw = yaw_deltas[level].permute(1, 2, 0).reshape(-1)
+                if topk_inds is not None:
+                    yaw = yaw[topk_inds]
+                output_yaws.append(anchors[:, 6] + yaw)
             mlvl_bboxes.append(bboxes)
             mlvl_scores.append(scores)
             mlvl_dir_scores.append(dir_cls_score)
@@ -541,6 +551,7 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         mlvl_bboxes = torch.cat(mlvl_bboxes)
         mlvl_scores = torch.cat(mlvl_scores)
         mlvl_dir_scores = torch.cat(mlvl_dir_scores)
+        output_yaw = torch.cat(output_yaws) if output_yaws else None
 
         if self.use_sigmoid_cls:
             # Add a dummy background class to the front when using sigmoid
@@ -552,15 +563,17 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
             mlvl_bboxes_for_nms = input_meta['box_type_3d'](mlvl_bboxes, box_dim=self.box_code_size).bev
             results = box3d_multiclass_scale_nms(mlvl_bboxes, mlvl_bboxes_for_nms,
                                                  mlvl_scores, score_thr, cfg.max_num,
-                                                 cfg, mlvl_dir_scores)
+                                                 cfg, mlvl_dir_scores, output_yaw)
         else:
             mlvl_bboxes_for_nms = xywhr2xyxyr(input_meta['box_type_3d'](
                 mlvl_bboxes, box_dim=self.box_code_size).bev)
             results = box3d_multiclass_nms(mlvl_bboxes, mlvl_bboxes_for_nms,
                                            mlvl_scores, score_thr, cfg.max_num,
-                                           cfg, mlvl_dir_scores)
+                                           cfg, mlvl_dir_scores, output_yaw)
 
-        bboxes, scores, labels, dir_scores = results
+        bboxes, scores, labels, dir_scores = results[:4]
+        if output_yaw is not None:
+            bboxes[:, 6] = results[4]
         if bboxes.shape[0] > 0:
             dir_rot = limit_period(bboxes[..., 6] - self.dir_offset,
                                    self.dir_limit_offset, np.pi)

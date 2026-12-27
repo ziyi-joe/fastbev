@@ -165,6 +165,9 @@ class FastBEV(BaseDetector):
         self.backproject = backproject
         # checkpoint
         self.with_cp = with_cp
+        # Set by train_qat when output distillation is enabled.
+        self.qat_bbox_kd = None
+        self.qat_head_kd = None
 
         # init onnx session one time
         if self.test_cfg.get('test_mode', None) in ['test_onnx', 'test_custom']:
@@ -216,7 +219,7 @@ class FastBEV(BaseDetector):
         ###################### backbone resnet + fpn ######################
         if mode in ['test', 'train', 'test_pth']:
             # QAT replaces this subgraph. Unset qat_2d_model keeps the float path.
-            if getattr(self, 'qat_2d_model', None) is not None and mode == 'train':
+            if getattr(self, 'qat_2d_model', None) is not None and mode in ['train', 'test', 'test_pth']:
                 mlvl_feats = [self._qat_forward_2d(img)]
                 features_2d = None
                 x = None
@@ -404,7 +407,7 @@ class FastBEV(BaseDetector):
         x = mlvl_volumes
         B, seq, C, X, Y = x.shape
         # QAT 3D graph takes the four projected volumes. Float path continues below.
-        if getattr(self, 'qat_3d_model', None) is not None and mode == 'train':
+        if getattr(self, 'qat_3d_model', None) is not None and mode in ['train', 'test', 'test_pth']:
             return x, None, None, None, None
         # [bs, seq, Z*C, X, Y] -> [bs, seq*Z*C, X, Y]
         x = x.reshape(B, seq*C, X, Y)
@@ -485,6 +488,86 @@ class FastBEV(BaseDetector):
             torch.cat(embeds, dim=0),
         )
 
+    def _float_head_outputs(self, bev):
+        """Float cls / bbox / dir on the same BEV volumes the 3D DAL graph sees.
+
+        ``bev`` is ``[B, 4, 256, X, Y]``. The teacher stays in eval mode so BN
+        matches the exported float graph used by stage 1300.
+        """
+        neck_training = self.neck_3d.training
+        head_training = self.bbox_head.training
+        self.neck_3d.eval()
+        self.bbox_head.eval()
+        cls_preds, bbox_preds, dir_preds = [], [], []
+        with torch.no_grad():
+            for b in range(bev.shape[0]):
+                feat = torch.cat(
+                    [bev[b:b + 1, k] for k in range(bev.shape[1])], dim=1)
+                neck_out = self.neck_3d(feat)
+                cls_score, bbox_pred, dir_pred = self.bbox_head(neck_out)
+                cls_preds.append(cls_score[0])
+                bbox_preds.append(bbox_pred[0])
+                dir_preds.append(dir_pred[0])
+        if neck_training:
+            self.neck_3d.train()
+        if head_training:
+            self.bbox_head.train()
+        return (
+            torch.cat(cls_preds, dim=0),
+            torch.cat(bbox_preds, dim=0),
+            torch.cat(dir_preds, dim=0),
+        )
+
+    def _float_bbox_pred(self, bev):
+        """Float bbox_pred on the same BEV volumes the 3D DAL graph sees."""
+        return self._float_head_outputs(bev)[1]
+
+    def _match_kd_tensor(self, student, teacher, name):
+        if student.shape != teacher.shape:
+            raise RuntimeError(
+                '{} distill shape mismatch: student {} teacher {}'.format(
+                    name, tuple(student.shape), tuple(teacher.shape)))
+
+    def _bbox_kd_losses(self, student, teacher, kd_cfg):
+        self._match_kd_tensor(student, teacher, 'bbox_pred')
+        mse = F.mse_loss(student, teacher)
+        cosine = F.cosine_similarity(
+            student.reshape(student.shape[0], -1),
+            teacher.reshape(teacher.shape[0], -1),
+            dim=1).mean()
+        mse_weight = float(kd_cfg.get('mse_weight', 20.0))
+        cos_weight = float(kd_cfg.get('cos_weight', 50.0))
+        return {
+            'loss_bbox_kd_mse': mse_weight * mse,
+            'loss_bbox_kd_cos': cos_weight * (1.0 - cosine),
+        }
+
+    def _head_kd_losses(self, student_cls, student_bbox, student_dir,
+                        teacher_cls, teacher_bbox, teacher_dir, kd_cfg):
+        """Pull quantized detection heads back to the float logits.
+
+        Cosine can stay high while cls_score saturates, so the cls terms use
+        logit MSE and sigmoid MSE. Those two decide score_thr=0.4 ranking.
+        """
+        self._match_kd_tensor(student_cls, teacher_cls, 'cls_score')
+        self._match_kd_tensor(student_bbox, teacher_bbox, 'bbox_pred')
+        self._match_kd_tensor(student_dir, teacher_dir, 'dir_cls_preds')
+        cls_mse = F.mse_loss(student_cls, teacher_cls)
+        cls_sig = F.mse_loss(student_cls.sigmoid(), teacher_cls.sigmoid())
+        bbox_mse = F.mse_loss(student_bbox, teacher_bbox)
+        bbox_cos = F.cosine_similarity(
+            student_bbox.reshape(student_bbox.shape[0], -1),
+            teacher_bbox.reshape(teacher_bbox.shape[0], -1),
+            dim=1).mean()
+        dir_mse = F.mse_loss(student_dir, teacher_dir)
+        return {
+            'loss_cls_kd_mse': float(kd_cfg.get('cls_mse_weight', 8.0)) * cls_mse,
+            'loss_cls_kd_sig': float(kd_cfg.get('cls_sig_weight', 40.0)) * cls_sig,
+            'loss_bbox_kd_mse': float(kd_cfg.get('bbox_mse_weight', 8.0)) * bbox_mse,
+            'loss_bbox_kd_cos': float(kd_cfg.get('bbox_cos_weight', 20.0)) * (1.0 - bbox_cos),
+            'loss_dir_kd_mse': float(kd_cfg.get('dir_mse_weight', 2.0)) * dir_mse,
+        }
+
     def _forward_train_qat(
         self, img, img_metas, gt_bboxes_3d, gt_labels_3d, version=None, **kwargs
     ):
@@ -494,7 +577,26 @@ class FastBEV(BaseDetector):
         loss_det = self.bbox_head.loss(
             [cls_score], [bbox_pred], [dir_cls_preds],
             gt_bboxes_3d, gt_labels_3d, img_metas)
+        head_kd = getattr(self, 'qat_head_kd', None)
+        bbox_kd = getattr(self, 'qat_bbox_kd', None)
+        kd_cfg = head_kd or bbox_kd
+        det_weight = 1.0
+        if kd_cfg:
+            det_weight = float(kd_cfg.get('det_weight', 1.0))
+        if det_weight != 1.0:
+            loss_det = {
+                key: (value * det_weight if torch.is_tensor(value) else value)
+                for key, value in loss_det.items()
+            }
         losses.update(loss_det)
+        if head_kd:
+            teacher_cls, teacher_bbox, teacher_dir = self._float_head_outputs(bev)
+            losses.update(self._head_kd_losses(
+                cls_score, bbox_pred, dir_cls_preds,
+                teacher_cls, teacher_bbox, teacher_dir, head_kd))
+        elif bbox_kd:
+            teacher_bbox = self._float_bbox_pred(bev)
+            losses.update(self._bbox_kd_losses(bbox_pred, teacher_bbox, bbox_kd))
         bev_gt = kwargs.get('bev_map', None)
         if bev_gt is not None:
             has_lane = bev_gt.reshape(bev_gt.shape[0], -1).sum(dim=1) > 0
@@ -670,12 +772,37 @@ class FastBEV(BaseDetector):
 
         return x
 
+    def _qat_mask_unused_cls(self, cls_score):
+        """Keep the classes that have NMS configs.
+
+        The head is built with 10 classes, while test NMS lists cover the 4
+        trained labels. Quantized unused channels can spike above score_thr
+        and abort NMS. Those labels are outside the Dianchuang mAP set.
+        """
+        nms_types = self.test_cfg.get('nms_type_list', None)
+        if not nms_types:
+            return cls_score
+        n_keep = len(nms_types)
+        n_cls = int(self.bbox_head.num_classes)
+        if n_keep >= n_cls:
+            return cls_score
+        b, _, h, w = cls_score.shape
+        cls_score = cls_score.view(b, -1, n_cls, h, w).clone()
+        cls_score[:, :, n_keep:] = -20.0
+        return cls_score.view(b, -1, h, w)
+
     def simple_test(self, img, img_metas, mode):
         bbox_results = []
         feature_bev, _, features_2d, prev_bev, instance_map = self.extract_feat(img, img_metas, mode)
 
         if self.bbox_head is not None:
-            if self.test_cfg.get('test_mode', False) == 'test_pth':
+            if getattr(self, 'qat_3d_model', None) is not None:
+                cls_score, bbox_pred, dir_cls_preds, pred_bev_map, instance_map = (
+                    self._qat_forward_3d(feature_bev))
+                cls_score = self._qat_mask_unused_cls(cls_score)
+                x = ([cls_score], [bbox_pred], [dir_cls_preds])
+                prev_bev = pred_bev_map
+            elif self.test_cfg.get('test_mode', False) == 'test_pth':
                 x = self.bbox_head(feature_bev)
             elif self.test_cfg.get('test_mode', False) == 'test_onnx':
                 x = feature_bev
@@ -689,8 +816,8 @@ class FastBEV(BaseDetector):
         else:
             bbox_results = [dict()]
 
-        # BEV semantic seg
-        if self.seg_head is not None:
+        # BEV semantic seg. QAT already produced pred_bev_map above.
+        if self.seg_head is not None and getattr(self, 'qat_3d_model', None) is None:
             x_bev = self.seg_head(feature_bev)
             bbox_results[0]['bev_seg'] = x_bev
 
